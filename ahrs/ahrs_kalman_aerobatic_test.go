@@ -135,14 +135,20 @@ type aeroResult struct {
 // flyAerobatic flies fig at 20 Hz through a KalmanAHRS set up as the daemon
 // sets it up (I-RVDX-like calibrations aside: chip aligned, C at 1 g), with
 // cfg on top, the sensors reading with sens's errors.
-func flyAerobatic(fig aeroFigure, sens aeroSensors, cfg map[string]float64) (r aeroResult) {
-	rng := rand.New(rand.NewSource(1))
+func flyAerobatic(fig aeroFigure, sens aeroSensors, cfg map[string]float64) aeroResult {
 	k := NewKalmanAHRS()
 	c, d, q := [3]float64{0, 0, 1}, [3]float64{0, 0, 0}, [4]float64{1, 0, 0, 0}
 	k.SetCalibrations(&c, &d)
 	k.SetSensorQuaternion(&q)
 	k.SetConfig(map[string]float64{"MagField": aeroField, "MagDip": aeroDip, "MagBiasSigma": 3})
 	k.SetConfig(cfg)
+	return flyAerobaticEngine(fig, sens, k)
+}
+
+// flyAerobaticEngine flies fig through engine k, set up for a chip aligned
+// with the aircraft and C at 1 g.
+func flyAerobaticEngine(fig aeroFigure, sens aeroSensors, k AHRSProvider) (r aeroResult) {
+	rng := rand.New(rand.NewSource(1))
 	m := NewMeasurement()
 	n := func(sd float64) float64 { return sd * rng.NormFloat64() }
 
@@ -176,7 +182,9 @@ func flyAerobatic(fig aeroFigure, sens aeroSensors, cfg map[string]float64) (r a
 		m.W1, m.W2, m.W3 = w[0], w[1], w[2]
 		k.Compute(m)
 
-		dot := tr.e31*k.e31 + tr.e32*k.e32 + tr.e33*k.e33
+		est := k.GetState()
+		ke := QuaternionToRotationMatrix(est.E0, est.E1, est.E2, est.E3)
+		dot := tr.e31*ke[2][0] + tr.e32*ke[2][1] + tr.e33*ke[2][2]
 		e := math.Acos(math.Max(-1, math.Min(1, dot))) / Deg
 		_, _, hdg := k.RollPitchHeading()
 		eh := math.Abs(math.Remainder(hdg/Deg, 360)) // the truth flies north
