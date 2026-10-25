@@ -10,6 +10,10 @@ import (
 
 type KalmanState struct {
 	State
+	// AngleOfAttackSigma (kt) is how far the airflow may come from below the
+	// nose: the angle of attack the coordinated-flight pseudo-measurement of
+	// U3 allows.  0 is the original 1 kt.
+	AngleOfAttackSigma float64
 }
 
 func (s *KalmanState) CalcRollPitchHeadingUncertainty() (droll float64, dpitch float64, dheading float64) {
@@ -205,7 +209,11 @@ func (s *KalmanState) Update(m *Measurement) {
 	// U2, U3 are just here to bias toward coordinated flight
 	//TODO westphae: not sure I really want these to not be BIG
 	m.M.Set(1, 1, 1)
-	m.M.Set(2, 2, 1)
+	v = 1
+	if s.AngleOfAttackSigma > 0 {
+		v = s.AngleOfAttackSigma * s.AngleOfAttackSigma
+	}
+	m.M.Set(2, 2, v)
 
 	if m.WValid {
 		_, _, v = m.Accums[3](m.W1)
