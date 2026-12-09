@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 jobs:
-  # make check: gofmt (GOFMT_PKGS), go vet, host build, arm64/arm cross-build,
+  # make check: gofmt, go vet, host build, arm64/arm cross-build,
   # go test with coverage. The same gate runs locally before every commit.
   # Hardware tests (the */test/read_*.go programs, TestBMP280Setup) need a
   # Raspberry Pi with the sensor on I2C and skip here.

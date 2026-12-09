@@ -3,10 +3,8 @@
 
 GO ?= go
 
-# Packages kept gofmt-clean. Most of the tree predates gofmt's current rules
-# (alignment, 0X hex literals); add a package here once it has been formatted
-# in a commit of its own, never as a side effect of another change.
-GOFMT_PKGS := gdl90Listener
+# The whole tree is gofmt-clean (#10): keep it so.
+GOFMT_PKGS := .
 
 # Tests known to fail, each with its open issue. They stay out of the gate
 # until fixed; remove the entry in the commit that fixes the test.
@@ -23,10 +21,8 @@ fmt:
 	@out=$$(gofmt -l $(GOFMT_PKGS)); \
 	if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
 
-# composites=false: ahrs/quaternions_test.go builds quaternion.Quaternion with
-# unkeyed fields throughout; every other vet analyzer is enforced.
 vet:
-	$(GO) vet -composites=false ./...
+	$(GO) vet ./...
 
 build:
 	$(GO) build ./...

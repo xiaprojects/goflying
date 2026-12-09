@@ -13,9 +13,9 @@ import (
 	"os"
 	"time"
 
-	"github.com/xiaprojects/goflying/ahrsweb"
 	"fmt"
 	"github.com/gorilla/websocket"
+	"github.com/xiaprojects/goflying/ahrsweb"
 	"net/url"
 	"os/signal"
 )

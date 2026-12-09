@@ -1,9 +1,9 @@
 package main
 
 import (
-	"github.com/xiaprojects/goflying/bmp280"
 	"fmt"
 	"github.com/kidoman/embd"
+	"github.com/xiaprojects/goflying/bmp280"
 	"time"
 )
 

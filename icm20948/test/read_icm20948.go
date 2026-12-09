@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/kidoman/embd"
 	"github.com/xiaprojects/goflying/ahrs"
 	"github.com/xiaprojects/goflying/icm20948"
-	"github.com/kidoman/embd"
 )
 
 func main() {

@@ -7,9 +7,9 @@ import (
 	//"math"
 	"net/url"
 
-	"github.com/xiaprojects/goflying/ahrs"
 	"fmt"
 	"github.com/gorilla/websocket"
+	"github.com/xiaprojects/goflying/ahrs"
 )
 
 type KalmanListener struct {

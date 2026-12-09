@@ -45,7 +45,7 @@ type SimpleState struct {
 	logMap                        map[string]interface{} // Map only for analysis/debugging
 }
 
-//NewSimpleAHRS returns a new Simple AHRS object.
+// NewSimpleAHRS returns a new Simple AHRS object.
 // It is initialized with a beginning sensor orientation quaternion f0.
 func NewSimpleAHRS() (s *SimpleState) {
 	s = new(SimpleState)

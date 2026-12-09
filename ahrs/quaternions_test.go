@@ -71,18 +71,18 @@ func TestRoundTrips(t *testing.T) {
 }
 
 func TestSpecificToQuaternion(t *testing.T) {
-	phis :=   []float64{ 0,    0,  0,      0,      0,    0,        0,  Pi/3, Pi/3, -2*Pi/3}
-	thetas := []float64{ 0,    0,  0,      0,      0, Pi/3,    -Pi/3,     0,    0,       0}
-	psis :=   []float64{ 0, Pi/2, Pi, 4*Pi/3, 3*Pi/2, Pi/2,   5*Pi/3,  Pi/2,    0,      Pi}
-	u1s :=    []float64{ 0,    1,  0,   -c30,     -1,  c60, -c30*c60,     1,    0,       0}
-	u2s :=    []float64{ 1,    0, -1,   -c60,      0,    0,  c60*c60,     0,    1,      -1}
-	u3s :=    []float64{ 0,    0,  0,      0,      0,  c30,     -c30,     0,    0,       0}
-	v1s :=    []float64{-1,    0,  1,    c60,      0,    0,     -c60,     0, -c60,    -c60}
-	v2s :=    []float64{ 0,    1,  0,   -c30,     -1,    1,     -c30,   c60,    0,       0}
-	v3s :=    []float64{ 0,    0,  0,      0,      0,    0,        0,   c30,  c30,    -c30}
-	w1s :=    []float64{ 0,    0,  0,      0,      0, -c30, -c30*c30,     0,  c30,     c30}
-	w2s :=    []float64{ 0,    0,  0,      0,      0,    0,  c60*c30,  -c30,    0,       0}
-	w3s :=    []float64{ 1,    1,  1,      1,      1,  c60,      c60,   c60,  c60,    -c60}
+	phis := []float64{0, 0, 0, 0, 0, 0, 0, Pi / 3, Pi / 3, -2 * Pi / 3}
+	thetas := []float64{0, 0, 0, 0, 0, Pi / 3, -Pi / 3, 0, 0, 0}
+	psis := []float64{0, Pi / 2, Pi, 4 * Pi / 3, 3 * Pi / 2, Pi / 2, 5 * Pi / 3, Pi / 2, 0, Pi}
+	u1s := []float64{0, 1, 0, -c30, -1, c60, -c30 * c60, 1, 0, 0}
+	u2s := []float64{1, 0, -1, -c60, 0, 0, c60 * c60, 0, 1, -1}
+	u3s := []float64{0, 0, 0, 0, 0, c30, -c30, 0, 0, 0}
+	v1s := []float64{-1, 0, 1, c60, 0, 0, -c60, 0, -c60, -c60}
+	v2s := []float64{0, 1, 0, -c30, -1, 1, -c30, c60, 0, 0}
+	v3s := []float64{0, 0, 0, 0, 0, 0, 0, c30, c30, -c30}
+	w1s := []float64{0, 0, 0, 0, 0, -c30, -c30 * c30, 0, c30, c30}
+	w2s := []float64{0, 0, 0, 0, 0, 0, c60 * c30, -c30, 0, 0}
+	w3s := []float64{1, 1, 1, 1, 1, c60, c60, c60, c60, -c60}
 
 	x := quaternion.Quaternion{X: 1}
 	y := quaternion.Quaternion{Y: 1}
@@ -131,10 +131,10 @@ func TestSpecificToQuaternion(t *testing.T) {
 // A negative pitch rate about the y-axis should pitch the nose up
 func TestPitchRotationQuaternion(t *testing.T) {
 
-	q_nose_aircraft := quaternion.Quaternion{0, 1, 0, 0}
-	q_rt_wing_aircraft := quaternion.Quaternion{0, 0, -1, 0}
-	q_ae := quaternion.Quaternion{1, 0, 0, 0} // headed East
-	h_a := quaternion.Quaternion{1, 0, -0.5 * Pi / 180, 0}
+	q_nose_aircraft := quaternion.Quaternion{W: 0, X: 1, Y: 0, Z: 0}
+	q_rt_wing_aircraft := quaternion.Quaternion{W: 0, X: 0, Y: -1, Z: 0}
+	q_ae := quaternion.Quaternion{W: 1, X: 0, Y: 0, Z: 0} // headed East
+	h_a := quaternion.Quaternion{W: 1, X: 0, Y: -0.5 * Pi / 180, Z: 0}
 
 	q_nose_pitched_a := quaternion.Prod(h_a, q_nose_aircraft, h_a.Conj())
 	q_nose_pitched_e := quaternion.Prod(q_ae.Conj(), q_nose_pitched_a, q_ae)
@@ -152,10 +152,10 @@ func TestPitchRotationQuaternion(t *testing.T) {
 // A positive roll rate about the x-axis should roll the right wing down
 func TestRollRotationQuaternion(t *testing.T) {
 
-	q_nose_aircraft := quaternion.Quaternion{0, 1, 0, 0}
-	q_rt_wing_aircraft := quaternion.Quaternion{0, 0, -1, 0}
-	q_ae := quaternion.Quaternion{1, 0, 0, 0} // headed East
-	h_a := quaternion.Quaternion{1, 0.5 * Pi / 180, 0, 0}
+	q_nose_aircraft := quaternion.Quaternion{W: 0, X: 1, Y: 0, Z: 0}
+	q_rt_wing_aircraft := quaternion.Quaternion{W: 0, X: 0, Y: -1, Z: 0}
+	q_ae := quaternion.Quaternion{W: 1, X: 0, Y: 0, Z: 0} // headed East
+	h_a := quaternion.Quaternion{W: 1, X: 0.5 * Pi / 180, Y: 0, Z: 0}
 
 	q_nose_rolled_a := quaternion.Prod(h_a, q_nose_aircraft, h_a.Conj())
 	q_nose_rolled_e := quaternion.Prod(q_ae.Conj(), q_nose_rolled_a, q_ae)
@@ -173,10 +173,10 @@ func TestRollRotationQuaternion(t *testing.T) {
 // A negative yaw rate about the z-axis should turn the nose to the right
 func TestYawRotationQuaternion(t *testing.T) {
 
-	q_nose_aircraft := quaternion.Quaternion{0, 1, 0, 0}
-	q_rt_wing_aircraft := quaternion.Quaternion{0, 0, -1, 0}
-	q_ae := quaternion.Quaternion{1, 0, 0, 0} // headed East
-	h_a := quaternion.Quaternion{1, 0, 0, -0.5 * Pi / 180}
+	q_nose_aircraft := quaternion.Quaternion{W: 0, X: 1, Y: 0, Z: 0}
+	q_rt_wing_aircraft := quaternion.Quaternion{W: 0, X: 0, Y: -1, Z: 0}
+	q_ae := quaternion.Quaternion{W: 1, X: 0, Y: 0, Z: 0} // headed East
+	h_a := quaternion.Quaternion{W: 1, X: 0, Y: 0, Z: -0.5 * Pi / 180}
 
 	q_nose_yawed_a := quaternion.Prod(h_a, q_nose_aircraft, h_a.Conj())
 	q_nose_yawed_e := quaternion.Prod(q_ae.Conj(), q_nose_yawed_a, q_ae)
@@ -236,8 +236,8 @@ func TestQuaternionAToB(t *testing.T) {
 		bb = math.Sqrt(b1*b1 + b2*b2 + b3*b3)
 
 		q0, q1, q2, q3 = QuaternionAToB(a1, a2, a3, b1, b2, b3)
-		a = quaternion.Quaternion{0, a1 / aa, a2 / aa, a3 / aa}
-		q = quaternion.Quaternion{q0, q1, q2, q3}
+		a = quaternion.Quaternion{W: 0, X: a1 / aa, Y: a2 / aa, Z: a3 / aa}
+		q = quaternion.Quaternion{W: q0, X: q1, Y: q2, Z: q3}
 		z = quaternion.Prod(q, a, q.Conj())
 		if notSmall(z.W) || notSmall(z.X-b1/bb) ||
 			notSmall(z.Y-b2/bb) || notSmall(z.Z-b3/bb) {
@@ -250,8 +250,8 @@ func TestQuaternionAToB(t *testing.T) {
 
 	// Additional test: opposite vectors
 	q0, q1, q2, q3 = QuaternionAToB(a1, a2, a3, -a1, -a2, -a3)
-	a = quaternion.Quaternion{0, a1, a2, a3}
-	q = quaternion.Quaternion{q0, q1, q2, q3}
+	a = quaternion.Quaternion{W: 0, X: a1, Y: a2, Z: a3}
+	q = quaternion.Quaternion{W: q0, X: q1, Y: q2, Z: q3}
 	z = quaternion.Prod(q, a, q.Conj())
 	if notSmall(z.W) || notSmall(z.X+a1) ||
 		notSmall(z.Y+a2) || notSmall(z.Z+a3) {
@@ -266,17 +266,17 @@ func TestQuaternionAToB(t *testing.T) {
 // Composing pitch & yaw rotations results in just separate net rotations
 func TestMultipleRotations(t *testing.T) {
 	// Starting orientation: nose pointing East, no roll
-	q0 := quaternion.Quaternion{1, 0, 0, 0}
+	q0 := quaternion.Quaternion{W: 1, X: 0, Y: 0, Z: 0}
 	q0 = q0.Unit()
 	p := Pi / 3  // Pitch up
 	r := Pi / 4  // Roll right
 	y := +Pi / 2 // Yaw left
 
 	// Define some rotations in appropriate frame
-	qap1 := quaternion.Quaternion{math.Cos(-p / 2), 0, math.Sin(-p / 2), 0}
-	qap2 := qap1.Conj()                                         // Conj for opposite action
-	qey := quaternion.Quaternion{math.Cos(y / 2), 0, 0, math.Sin(y / 2)}  // Yaw is always defined in the earth frame, no matter the attitude
-	qar1 := quaternion.Quaternion{math.Cos(r / 2), math.Sin(r / 2), 0, 0} // Roll is always defined in the aircraft frame, no matter the attitude
+	qap1 := quaternion.Quaternion{W: math.Cos(-p / 2), X: 0, Y: math.Sin(-p / 2), Z: 0}
+	qap2 := qap1.Conj()                                                               // Conj for opposite action
+	qey := quaternion.Quaternion{W: math.Cos(y / 2), X: 0, Y: 0, Z: math.Sin(y / 2)}  // Yaw is always defined in the earth frame, no matter the attitude
+	qar1 := quaternion.Quaternion{W: math.Cos(r / 2), X: math.Sin(r / 2), Y: 0, Z: 0} // Roll is always defined in the aircraft frame, no matter the attitude
 	qar2 := qar1.Conj()
 
 	// Earth frame
@@ -329,7 +329,7 @@ func TestMultipleRotations(t *testing.T) {
 // Composing a large number of small aircraft-frame rotations (e.g. from a sensor) adds up to the net earth-frame rotation
 func TestSmallCompositions(t *testing.T) {
 	// Starting orientation: nose pointing East, no roll
-	q0 := quaternion.Quaternion{1, 0, 0, 0}
+	q0 := quaternion.Quaternion{W: 1, X: 0, Y: 0, Z: 0}
 	n := 100                    // Number of divisions for each rotation
 	dp := (Pi / 3) / float64(n) // Pitch up 60°
 	dr := (Pi / 4) / float64(n) // Roll right 45°
@@ -337,11 +337,11 @@ func TestSmallCompositions(t *testing.T) {
 
 	// Define some rotations in earth frame
 	var qqs []quaternion.Quaternion = []quaternion.Quaternion{
-		quaternion.Quaternion{math.Cos(-dp / 2), 0, math.Sin(-dp / 2), 0}, // Pitch up
-		quaternion.Quaternion{math.Cos(-dr / 2), math.Sin(-dr / 2), 0, 0}, // Roll left (aircraft frame!)
-		quaternion.Quaternion{math.Cos(dy / 2), 0, 0, math.Sin(dy / 2)},   // Yaw left
-		quaternion.Quaternion{math.Cos(dr / 2), math.Sin(dr / 2), 0, 0},   // Roll right (aircraft frame!)
-		quaternion.Quaternion{math.Cos(-dp / 2), math.Sin(-dp / 2), 0, 0}, // Pitch down
+		quaternion.Quaternion{W: math.Cos(-dp / 2), X: 0, Y: math.Sin(-dp / 2), Z: 0}, // Pitch up
+		quaternion.Quaternion{W: math.Cos(-dr / 2), X: math.Sin(-dr / 2), Y: 0, Z: 0}, // Roll left (aircraft frame!)
+		quaternion.Quaternion{W: math.Cos(dy / 2), X: 0, Y: 0, Z: math.Sin(dy / 2)},   // Yaw left
+		quaternion.Quaternion{W: math.Cos(dr / 2), X: math.Sin(dr / 2), Y: 0, Z: 0},   // Roll right (aircraft frame!)
+		quaternion.Quaternion{W: math.Cos(-dp / 2), X: math.Sin(-dp / 2), Y: 0, Z: 0}, // Pitch down
 	}
 
 	// Apply the rotations successively
@@ -360,7 +360,7 @@ func TestSmallCompositions(t *testing.T) {
 			// Apply to current aircraft-frame orientation
 			qqa = quaternion.Prod(qa.Conj(), qq, qa) // Translate from earth to aircraft frame
 			qa0, qa1, qa2, qa3 := QuaternionRotate(qa.W, qa.X, qa.Y, qa.Z, 2*qqa.X, 2*qqa.Y, 2*qqa.Z)
-			qa = quaternion.Quaternion{qa0, qa1, qa2, qa3}
+			qa = quaternion.Quaternion{W: qa0, X: qa1, Y: qa2, Z: qa3}
 		}
 	}
 

@@ -7,9 +7,9 @@ This book is highly recommended!
 package main
 
 import (
-	"github.com/xiaprojects/goflying/ahrsweb"
 	"flag"
 	"fmt"
+	"github.com/xiaprojects/goflying/ahrsweb"
 	"html/template"
 	"log"
 	"net/http"

@@ -1,9 +1,9 @@
 package main
 
 import (
-	"github.com/xiaprojects/goflying/ahrs"
 	"errors"
 	"github.com/skelterjohn/go.matrix"
+	"github.com/xiaprojects/goflying/ahrs"
 	"math"
 	"math/rand"
 	"sort"
@@ -19,12 +19,12 @@ var TimeError = errors.New("requested time is outside of scenario")
 
 // Situation defines a scenario by piecewise-linear interpolation
 type SituationSim struct {
-	t                  []float64 // times for situation, s
-	u1, u2, u3         []float64 // airspeed, kts, aircraft frame [F/B, R/L, and U/D]
-	phi, theta, psi    []float64 // attitude, rad [roll R/L, pitch U/D, heading N->E->S->W]
-	phi0, theta0, psi0 []float64 // base attitude, rad [adjust for position of stratux on glareshield]
-	v1, v2, v3         []float64 // windspeed, kts, earth frame [N/S, E/W, and U/D]
-	m1, m2, m3         []float64 // magnetometer reading
+	t                  []float64              // times for situation, s
+	u1, u2, u3         []float64              // airspeed, kts, aircraft frame [F/B, R/L, and U/D]
+	phi, theta, psi    []float64              // attitude, rad [roll R/L, pitch U/D, heading N->E->S->W]
+	phi0, theta0, psi0 []float64              // base attitude, rad [adjust for position of stratux on glareshield]
+	v1, v2, v3         []float64              // windspeed, kts, earth frame [N/S, E/W, and U/D]
+	m1, m2, m3         []float64              // magnetometer reading
 	logMap             map[string]interface{} // Map only for analysis/debugging
 }
 

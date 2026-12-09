@@ -102,7 +102,7 @@ All communication is via channels.
 */
 type MPU9250 struct {
 	i2cbus                embd.I2CBus
-	address               byte // I2C address; 0 means MPU_ADDRESS (0x68)
+	address               byte    // I2C address; 0 means MPU_ADDRESS (0x68)
 	scaleGyro, scaleAccel float64 // Max sensor reading for value 2**15-1
 	sampleRate            int
 	enableMag             bool
@@ -527,7 +527,7 @@ func (mpu *MPU9250) readSensors() {
 // goroutine has done its last bus transaction; the goroutine then closes C,
 // CAvg and CBuf, so a receive on them returns nil, ok false.  Calling it again
 // does nothing.
-//TODO westphae: need a way to start it going again!
+// TODO westphae: need a way to start it going again!
 func (mpu *MPU9250) CloseMPU() {
 	// Nothing to do bitwise for the 9250?
 	mpu.closeOnce.Do(func() { mpu.cClose <- true })
