@@ -40,8 +40,8 @@ func TestMagAverage(t *testing.T) {
 	}}
 	mpu := &ICM20948{i2cbus: bus, sampleRate: 50, enableMag: true, mcal1: 1, mcal2: 1, mcal3: 1}
 	mpu.mpuCalData.reset()
-	go mpu.readSensors()
-	time.Sleep(200 * time.Millisecond) // readSensors makes the channels; NewICM20948 waits the same way
+	mpu.start()
+	time.Sleep(200 * time.Millisecond) // let the read loop accumulate, as NewICM20948 waits
 	<-mpu.CAvg
 
 	windows := 0
@@ -69,8 +69,8 @@ func TestCloseMPU(t *testing.T) {
 	bus := &fakeBus{}
 	mpu := &ICM20948{i2cbus: bus, sampleRate: 50, enableMag: true, mcal1: 1, mcal2: 1, mcal3: 1}
 	mpu.mpuCalData.reset()
-	go mpu.readSensors()
-	time.Sleep(200 * time.Millisecond) // readSensors makes the channels; NewICM20948 waits the same way
+	mpu.start()
+	time.Sleep(200 * time.Millisecond) // let the read loop accumulate, as NewICM20948 waits
 	<-mpu.CAvg
 
 	mpu.CloseMPU()
@@ -95,4 +95,23 @@ func TestCloseMPU(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("a second CloseMPU blocks")
 	}
+}
+
+// The channels exist once start returns, with no wait: the caller and
+// CloseMPU use them straight away.  readSensors used to make them itself, so
+// a caller that did not sleep long enough read nil channels, and blocked on
+// them forever (#8; go test -race reported the unsynchronised write).
+func TestChannelsReadyOnStart(t *testing.T) {
+	mpu := &ICM20948{i2cbus: &fakeBus{}, sampleRate: 50, mcal1: 1, mcal2: 1, mcal3: 1}
+	mpu.mpuCalData.reset()
+	mpu.start()
+	if mpu.C == nil || mpu.CAvg == nil || mpu.CBuf == nil || mpu.cClose == nil {
+		t.Fatal("a channel is nil after start")
+	}
+	select {
+	case <-mpu.C:
+	case <-time.After(time.Second):
+		t.Fatal("C delivers nothing within 1 s of start")
+	}
+	mpu.CloseMPU()
 }

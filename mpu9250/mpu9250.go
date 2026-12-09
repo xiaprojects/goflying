@@ -113,6 +113,7 @@ type MPU9250 struct {
 	C                   <-chan *MPUData // Current instantaneous sensor values
 	CAvg                <-chan *MPUData // Average sensor values (since CAvg last read)
 	CBuf                <-chan *MPUData // Buffer of instantaneous sensor values
+	cC, cAvg, cBuf      chan *MPUData   // The send side of C, CAvg and CBuf, made by start
 	cClose              chan bool       // Turn off MPU polling
 	closeOnce           sync.Once       // CloseMPU stops the read goroutine once
 }
@@ -312,13 +313,25 @@ func NewMPU9250At(i2cbus *embd.I2CBus, address byte, sensitivityGyro, sensitivit
 		return nil, err
 	}
 
-	go mpu.readSensors()
+	mpu.start()
 
 	// Give the IMU time to fully initialize and then clear out any bad values from the averages.
 	time.Sleep(500 * time.Millisecond) // Make sure it's ready
 	<-mpu.CAvg                         // Discard the first readings.
 
 	return mpu, nil
+}
+
+// start makes the channels and then starts readSensors, so that they exist
+// before NewMPU9250 returns and the caller's reads of C, CAvg and CBuf, and
+// CloseMPU's send on cClose, happen after they were set (#8).
+func (mpu *MPU9250) start() {
+	mpu.cC = make(chan *MPUData)
+	mpu.cAvg = make(chan *MPUData)
+	mpu.cBuf = make(chan *MPUData, bufSize)
+	mpu.C, mpu.CAvg, mpu.CBuf = mpu.cC, mpu.cAvg, mpu.cBuf
+	mpu.cClose = make(chan bool)
+	go mpu.readSensors()
 }
 
 // readSensors polls the gyro, accelerometer and magnetometer sensors as well as the die temperature.
@@ -350,16 +363,11 @@ func (mpu *MPU9250) readSensors() {
 		magSampleRate = mpu.sampleRate
 	}
 
-	cC := make(chan *MPUData)
+	// The channels were made by start before this goroutine began (#8).
+	cC, cAvg, cBuf := mpu.cC, mpu.cAvg, mpu.cBuf
 	defer close(cC)
-	mpu.C = cC
-	cAvg := make(chan *MPUData)
 	defer close(cAvg)
-	mpu.CAvg = cAvg
-	cBuf := make(chan *MPUData, bufSize)
 	defer close(cBuf)
-	mpu.CBuf = cBuf
-	mpu.cClose = make(chan bool)
 	defer close(mpu.cClose)
 
 	clock := time.NewTicker(time.Duration(int(1000.0/float32(mpu.sampleRate)+0.5)) * time.Millisecond)
