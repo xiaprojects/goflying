@@ -21,16 +21,20 @@ non-login-shell PATH** — prefix commands with
 `export PATH=$PATH:/usr/local/bin:/usr/local/go/bin`. A harmless
 `GOPATH and GOROOT are the same directory` warning prints on every invocation.
 
-`go build ./...`, `go vet ./bmp280/...` and the pure-math tests
-(`go test ./bmp280/test/ -run TestBMP280Math`) all work here. Hardware-dependent
-code (I2C sensors, the `*/test/read_*.go` programs, `TestBMP280Setup`) cannot be
-exercised — no Raspberry Pi / I2C bus. Say so when a change touches those paths.
+**`make check` is the gate** (same as CI): gofmt on `GOFMT_PKGS`, `go vet
+-composites=false`, build, arm64 + arm cross-build, `go test ./...` with
+`-coverpkg=./...` coverage (`make cover` for per-function). `make race` exists but is
+not in the gate until #8 is fixed. Known-failing tests are excluded **by name** in
+`KNOWN_FAILING` in the Makefile, each with its issue (`TestJacobianState` #7).
+Hardware-dependent code (I2C sensors, the `*/test/read_*.go` programs,
+`TestBMP280Setup` — which skips off-Pi) cannot be exercised here — no Raspberry Pi /
+I2C bus. Say so when a change touches those paths.
 
 ## Layout
 
 | Path | Purpose |
 |------|---------|
-| `ahrs/` | Core library. `ahrs_defs.go` (State, Measurement, `AHRSProvider` interface, math helpers), `ahrs_kalman.go` + `ahrs_kalman1.go` (Kalman EKF stages), `ahrs_simple.go` (GPS-primary heuristic estimator — the one stratux actually ships), `quaternions.go`, `varianceAccumulator.go`, `sensorLogger.go` (CSV log). `docs/KalmanNotes.md` + `AHRS_Math.lyx` explain the model. |
+| `ahrs/` | Core library. `ahrs_defs.go` (State, Measurement, `AHRSProvider` interface, math helpers), `ahrs_kalman.go` + `ahrs_kalman1.go` (Kalman EKF stages), `ahrs_simple.go` (GPS-primary heuristic estimator — the one upstream stratux ships), `ahrs_kalman_provider.go` (`KalmanAHRS`, the EKF as an `AHRSProvider`), `ahrs_ins.go` (`INSAHRS`, gyro-propagated attitude with GPS velocity aiding), `quaternions.go`, `varianceAccumulator.go`, `sensorLogger.go` (CSV log). `docs/KalmanNotes.md` + `AHRS_Math.lyx` explain the model. |
 | `mpu9250/` | InvenSense MPU-9250 9-DOF IMU driver (I2C). |
 | `icm20948/` | InvenSense ICM-20948 9-DOF IMU driver (I2C). |
 | `bmp280/` | Bosch BMP280 **and BME280** pressure/temp(/humidity) driver (I2C). Auto-detects the chip by ID: `0x58` = BMP280, `0x60` = BME280 → `BMPData.Humidity` (%RH) is populated and `HasHumiditySensor()` returns true. BME680 (`0x61`, adds gas) is **not** supported here — its register map differs; it would need its own driver. |
@@ -39,8 +43,12 @@ exercised — no Raspberry Pi / I2C bus. Say so when a change touches those path
 | `gdl90Listener/` | Parses GDL90 UDP datagrams (ADS-B / stratux output). |
 | `*/test/` | `package main` programs run **on the Raspberry Pi** against real sensors (not `go test` units). |
 
-Genuine unit tests (pure math, run anywhere): `ahrs/quaternions_test.go`,
-`ahrs/ahrs_test.go`, `bmp280/test/bmp280_test.go`.
+Genuine unit tests (run anywhere): `ahrs/*_test.go` (quaternions, EKF Jacobians,
+KalmanAHRS/INSAHRS at-rest contract and aerobatic figures), `bmp280/test/bmp280_test.go`
+(compensation math), `mpu9250/*_test.go` and `icm20948/*_test.go` (on a fake
+`embd.I2CBus`: temperature formula, mag averaging, `CloseMPU`, I2C address).
+Coverage on 2026-12-09: 55% total — ahrs 84%, mpu9250 59%, icm20948 60%, bmp280 10%;
+ahrsweb, gdl90Listener, sim untested.
 
 ## Key interfaces / contracts
 
@@ -48,7 +56,8 @@ Genuine unit tests (pure math, run anywhere): `ahrs/quaternions_test.go`,
   `RollPitchHeading()`, `MagHeading()`, `SlipSkid()`, `RateOfTurn()`, `GLoad()`,
   `Valid()`, `Reset()`, `Get/SetCalibrations`, `Get/SetSensorQuaternion`,
   `SetConfig(map[string]float64)`, `GetState()`, `GetLogMap()`.
-  Implemented by `KalmanState` and `SimpleState` (`NewSimpleAHRS()`).
+  Implemented by `SimpleState` (`NewSimpleAHRS()`), `KalmanAHRS` (`NewKalmanAHRS()`)
+  and `INSAHRS` (`NewINSAHRS()`).
 - **`ahrs.State`** — aircraft frame: 1=nose, 2=left wing, 3=up. Earth frame
   (inertial): 1=east, 2=north, 3=up. Sensor frame is fixed in the aircraft
   frame, rotated by quaternion `F`. Units are noted per-field (kt, G, °/s, µT).
@@ -85,7 +94,8 @@ Genuine unit tests (pure math, run anywhere): `ahrs/quaternions_test.go`,
   `github.com/westphae/quaternion` and local `quaternions.go`.
 - Keep new drivers structurally parallel to `mpu9250.go` / `bmp280.go`
   (constructor `NewXXX(i2cbus *embd.I2CBus, ...)`, background read goroutine,
-  cal load/save, `Close`).
+  cal load/save, `Close`). A non-default I2C address goes through
+  `NewXXXAt(i2cbus, address, ...)`; every bus call uses `mpu.addr()` (#5).
 
 ## Current direction
 
@@ -93,6 +103,18 @@ Adding Bosch sensor support to the fork — recent commits: BME280 (merged PR),
 BME680, BMI270. When adding BMI270 (IMU) it must expose the same `MPUData`-style
 output and calibration flow the AHRS layer already expects; BME680/BME280 follow
 the `bmp280` pressure-driver pattern.
+
+## Development process (from roastbeef)
+
+Same as `../roastbeef/docs/certification/development-process.md`:
+Requirement → Architecture → Implementation → Automation test → Hardware check → Deploy.
+Only when the owner asks: open the issue first (`gh issue create -R xiaprojects/goflying`,
+labels enhancement / bug / documentation, five-section body), then one commit per step
+naming `#N`, staged by path, `make check` green at every commit, push to
+`stratux_master`, watch CI (`.github/workflows/ci.yml`, Go 1.27.3 like roastbeef),
+tick the issue and comment hashes + CI link; leave it open for hardware check/deploy.
+Skills: `goflying-finish-change` (gate + process), `goflying-sensor-driver`,
+`goflying-ahrs-change` in `.claude/skills/`.
 
 ## When changing code
 
