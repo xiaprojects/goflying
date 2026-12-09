@@ -7,6 +7,15 @@ import (
 	"github.com/skelterjohn/go.matrix"
 )
 
+func init() {
+	// go.matrix multiplies in parallel by default (parTimes2), and its
+	// goroutines share an unsynchronised counter: a data race on every Kalman
+	// step (#9).  The serial product adds the terms in the same order, so the
+	// results are bit-identical, and at 32x32 it is also faster.  This sets
+	// the library's global, so it applies to the whole process.
+	matrix.WhichParMethod = 0
+}
+
 const (
 	Pi      = math.Pi
 	G       = 32.1740 / 1.687810 // G is the acceleration due to gravity, kt/s

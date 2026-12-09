@@ -43,7 +43,7 @@ test:
 cover: test
 	$(GO) tool cover -func=$(COVERPROFILE)
 
-# Not in the gate yet: the IMU drivers set their channels inside the read
-# goroutine (#8), which the race detector reports.
+# The race detector, run by CI as its own job next to check. ahrs takes about
+# 2.5 min under -race, so it is kept out of check to keep the local loop fast.
 race:
-	$(GO) test -count=1 -race -skip '$(KNOWN_FAILING)' ./...
+	$(GO) test -count=1 -race -timeout 20m -skip '$(KNOWN_FAILING)' ./...
