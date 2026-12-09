@@ -41,3 +41,6 @@ sim/ahrs_sim
 public
 ahrsweb_server
 AHRS_Math.pdf
+
+# make check / make cover
+coverage.out

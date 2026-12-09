@@ -152,7 +152,7 @@ func TestBMP280Setup(t *testing.T) {
 		}
 	}
 
-	i2cbus := embd.NewI2CBus(1)
+	i2cbus := openI2CBus(t)
 	bmp, err = bmp280.NewBMP280(&i2cbus, bmp280.Address1, mode, standbyTime, filterCoeff, oversampTemp, oversampPress)
 	if err != nil {
 		bmp, err = bmp280.NewBMP280(&i2cbus, bmp280.Address2, mode, standbyTime, filterCoeff, oversampTemp, oversampPress)
@@ -236,4 +236,15 @@ func TestBMP280Setup(t *testing.T) {
 		checkAll(mode, standbyTime, filterCoeff, oversampTemp, x)
 	}
 	bmp.SetOversampPress(oversampPress)
+}
+
+// openI2CBus opens I2C bus 1, or skips the test on a host embd does not
+// support (anything but a Raspberry Pi / BeagleBone): embd panics there.
+func openI2CBus(t *testing.T) (bus embd.I2CBus) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Skipf("no I2C bus on this host (hardware test, run on the Pi): %v", r)
+		}
+	}()
+	return embd.NewI2CBus(1)
 }
