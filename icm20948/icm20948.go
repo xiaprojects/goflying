@@ -102,6 +102,7 @@ All communication is via channels.
 */
 type ICM20948 struct {
 	i2cbus                embd.I2CBus
+	address               byte // I2C address; 0 means MPU_ADDRESS (0x68)
 	scaleGyro, scaleAccel float64 // Max sensor reading for value 2**15-1
 	sampleRate            int
 	enableMag             bool
@@ -119,7 +120,14 @@ NewICM20948 creates a new ICM20948 object according to the supplied parameters. 
 is an error creating the object, an error is returned.
 */
 func NewICM20948(i2cbus *embd.I2CBus, sensitivityGyro, sensitivityAccel, sampleRate int, enableMag bool, applyHWOffsets bool) (*ICM20948, error) {
+	return NewICM20948At(i2cbus, MPU_ADDRESS, sensitivityGyro, sensitivityAccel, sampleRate, enableMag, applyHWOffsets)
+}
+
+// NewICM20948At is NewICM20948 for a chip at I2C address address: 0x68 (AD0 low)
+// or 0x69 (AD0 high).
+func NewICM20948At(i2cbus *embd.I2CBus, address byte, sensitivityGyro, sensitivityAccel, sampleRate int, enableMag bool, applyHWOffsets bool) (*ICM20948, error) {
 	var mpu = new(ICM20948)
+	mpu.address = address
 	if err := mpu.mpuCalData.load(); err != nil {
 		mpu.mpuCalData.reset()
 	}
@@ -914,7 +922,7 @@ func (mpu *ICM20948) ReadMagCalibration() error {
 
 func (mpu *ICM20948) i2cWrite(register, value byte) (err error) {
 
-	if errWrite := mpu.i2cbus.WriteByteToReg(MPU_ADDRESS, register, value); errWrite != nil {
+	if errWrite := mpu.i2cbus.WriteByteToReg(mpu.addr(), register, value); errWrite != nil {
 		err = fmt.Errorf("ICM20948 Error writing %X to %X: %s\n",
 			value, register, errWrite.Error())
 	} else {
@@ -924,7 +932,7 @@ func (mpu *ICM20948) i2cWrite(register, value byte) (err error) {
 }
 
 func (mpu *ICM20948) i2cRead(register byte) (value uint8, err error) {
-	value, errWrite := mpu.i2cbus.ReadByteFromReg(MPU_ADDRESS, register)
+	value, errWrite := mpu.i2cbus.ReadByteFromReg(mpu.addr(), register)
 	if errWrite != nil {
 		err = fmt.Errorf("i2cRead error: %s", errWrite.Error())
 	}
@@ -933,7 +941,7 @@ func (mpu *ICM20948) i2cRead(register byte) (value uint8, err error) {
 
 func (mpu *ICM20948) i2cRead2(register byte) (value int16, err error) {
 
-	v, errWrite := mpu.i2cbus.ReadWordFromReg(MPU_ADDRESS, register)
+	v, errWrite := mpu.i2cbus.ReadWordFromReg(mpu.addr(), register)
 	if errWrite != nil {
 		err = fmt.Errorf("ICM20948 Error reading %x: %s\n", register, errWrite.Error())
 	} else {
@@ -954,15 +962,23 @@ func (mpu *ICM20948) memWrite(addr uint16, data *[]byte) error {
 		return errors.New("Bad address: writing outside of memory bank boundaries")
 	}
 
-	err = mpu.i2cbus.WriteToReg(MPU_ADDRESS, ICMREG_BANK_SEL, tmp)
+	err = mpu.i2cbus.WriteToReg(mpu.addr(), ICMREG_BANK_SEL, tmp)
 	if err != nil {
 		return fmt.Errorf("ICM20948 Error selecting memory bank: %s\n", err.Error())
 	}
 
-	err = mpu.i2cbus.WriteToReg(MPU_ADDRESS, ICMREG_MEM_R_W, *data)
+	err = mpu.i2cbus.WriteToReg(mpu.addr(), ICMREG_MEM_R_W, *data)
 	if err != nil {
 		return fmt.Errorf("ICM20948 Error writing to the memory bank: %s\n", err.Error())
 	}
 
 	return nil
+}
+
+// addr is the chip's I2C address, MPU_ADDRESS unless set.
+func (mpu *ICM20948) addr() byte {
+	if mpu.address == 0 {
+		return MPU_ADDRESS
+	}
+	return mpu.address
 }
