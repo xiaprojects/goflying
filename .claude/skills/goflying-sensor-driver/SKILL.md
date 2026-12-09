@@ -13,10 +13,10 @@ description: How to add or change an I2C sensor driver in goflying (mpu9250, icm
   in tests keep working.
 - **Every** bus call goes through `mpu.addr()`: `i2cWrite`, `i2cRead`, `i2cRead2`, `memWrite`.
   Grep the package for the default address constant to make sure none is left.
-- The background `readSensors()` goroutine pushes `*MPUData` on `C` / `CAvg` / `CBuf`, and
-  `CloseMPU()` stops it, idempotently (`closeOnce`). The channels are currently created *inside*
-  the goroutine: a known race (#8). Don't copy that into a new driver. Create the channels in the
-  constructor.
+- `start()` makes the channels (unexported send side `cC`/`cAvg`/`cBuf`, exported receive-only
+  `C`/`CAvg`/`CBuf`, and `cClose`), then runs `go readSensors()`, which pushes `*MPUData` on them.
+  `CloseMPU()` stops it, idempotently (`closeOnce`). Never make channels inside the goroutine:
+  that was the race fixed in #8. `TestChannelsReadyOnStart` guards it. Run `make race`.
 - **Never panic** on an I2C error. Return it, or set the error fields in `MPUData`. stratux has
   crashed on this before.
 - IMU output is `MPUData` (G1..3 °/s, A1..3 G, M1..3 µT, Temp, timestamps/DT), so that the `ahrs`
@@ -51,7 +51,7 @@ dropped). Recipes:
 - **Address:** wrap `fakeBus` in a recorder that also implements `WriteToReg` (used by
   `memWrite`), and assert that every transaction hit the address. See
   `mpu9250/address_test.go`.
-- **Read loop:** build the struct literal, `mpuCalData.reset()`, `go mpu.readSensors()`, sleep
+- **Read loop:** build the struct literal, `mpuCalData.reset()`, `mpu.start()`, sleep
   200 ms, then read `CAvg`. See `TestMagAverage` and `TestCloseMPU`.
 - **Bosch compensation math:** feed the datasheet's worked example (`TestBMP280Math`).
 - A test that opens a real bus must skip off-Pi: `embd.NewI2CBus` panics on an unsupported host

@@ -41,6 +41,16 @@ commit tested back to `aed39df`; older ones don't build with today's toolchain. 
 `go test -count=1 -run '^TestJacobianState$' ./ahrs/`. If you fix it, remove it from the
 Makefile and close #7.
 
+Diagnosis so far (2026-12-09): the 22–25 block equals, to 6 digits, `I − f fᵀ`, the projection
+that `normalize()` applies to the sensor quaternion F inside `Predict`. The analytic Jacobian
+leaves it out, and the numerical one sees it. The 6–9 block is probably the same effect, through
+the test's own renormalisation of the perturbed E. Whether to project in the test or in
+`calcJacobianState` is a modelling decision: projecting in the filter changes the Kalman gains.
+Validate it in `sim/` and decide it with the owner, not as a side fix.
+
+`init()` in `ahrs_defs.go` sets `matrix.WhichParMethod = 0`. go.matrix's parallel product has a
+data race (#9), and the serial product is bit-identical and faster. Keep it.
+
 ## Validate, don't assume
 
 - Add the scenario as a `sim.Situation` (analytic flight in `sim/situationSim.go`, or a CSV replay

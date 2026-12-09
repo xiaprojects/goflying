@@ -21,18 +21,18 @@ The `GOPATH and GOROOT are the same directory` warning on every call is harmless
 ## 1. Gate
 
 ```sh
-make check      # fmt (GOFMT_PKGS) · vet -composites=false · build · arm64+arm cross · test + coverage
+make check      # gofmt (whole tree) · go vet · build · arm64+arm cross · test + coverage
 make cover      # per-function coverage from coverage.out
-make race       # NOT in the gate until #8 is fixed: expect the IMU readSensors race
+make race       # CI job 'race', ~2.5 min: run it when touching goroutines, channels or ahrs
 ```
 
-- CI (`.github/workflows/ci.yml`) runs exactly `make check` with Go 1.27.3, the pin in roastbeef's Dockerfile.
+- CI (`.github/workflows/ci.yml`) runs `make check` and `make race` as two jobs, with Go 1.27.3, the pin in roastbeef's Dockerfile.
 - **Known failing** tests are listed by name in `KNOWN_FAILING` in the Makefile, each with its
   issue. Never add one to get past the gate without opening an issue for it, and remove the entry
   in the commit that fixes the test.
-- gofmt is gated only on `GOFMT_PKGS`. Most files predate current gofmt. **Don't reformat a file
-  as a side effect.** Format a package in a commit of its own, then add it to the list.
-- Go test files must stay gofmt-clean, even in ungated packages.
+- The whole tree is gofmt-clean and vet-clean with every analyzer (#10). Keep it so.
+- `.gitignore` has an `ahrsweb_server` pattern that matches the directory of tracked files. Stage
+  those with `git add -u <path>`, not `-f`.
 - `ahrs` tests take about 25 s. The driver tests use real tickers (2–4 s).
 - To be sure a commit passes on its own (untracked files can hide a failure):
   ```sh

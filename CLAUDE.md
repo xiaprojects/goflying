@@ -21,11 +21,12 @@ non-login-shell PATH** — prefix commands with
 `export PATH=$PATH:/usr/local/bin:/usr/local/go/bin`. A harmless
 `GOPATH and GOROOT are the same directory` warning prints on every invocation.
 
-**`make check` is the gate** (same as CI): gofmt on `GOFMT_PKGS`, `go vet
--composites=false`, build, arm64 + arm cross-build, `go test ./...` with
-`-coverpkg=./...` coverage (`make cover` for per-function). `make race` exists but is
-not in the gate until #8 is fixed. Known-failing tests are excluded **by name** in
-`KNOWN_FAILING` in the Makefile, each with its issue (`TestJacobianState` #7).
+**`make check` is the gate** (CI job `check`): gofmt on the whole tree, `go vet`
+(all analyzers), build, arm64 + arm cross-build, `go test ./...` with
+`-coverpkg=./...` coverage (`make cover` for per-function). **`make race`** is the CI
+job `race` (~2.5 min, mostly `ahrs`); run it too when touching goroutines, channels or
+`ahrs`. Known-failing tests are excluded **by name** in `KNOWN_FAILING` in the
+Makefile, each with its issue (`TestJacobianState` #7).
 Hardware-dependent code (I2C sensors, the `*/test/read_*.go` programs,
 `TestBMP280Setup` — which skips off-Pi) cannot be exercised here — no Raspberry Pi /
 I2C bus. Say so when a change touches those paths.
@@ -96,6 +97,10 @@ ahrsweb, gdl90Listener, sim untested.
   (constructor `NewXXX(i2cbus *embd.I2CBus, ...)`, background read goroutine,
   cal load/save, `Close`). A non-default I2C address goes through
   `NewXXXAt(i2cbus, address, ...)`; every bus call uses `mpu.addr()` (#5).
+  Channels are made in `start()` before `go readSensors()`, never inside the
+  goroutine (#8).
+- `ahrs` sets `matrix.WhichParMethod = 0` (serial go.matrix product) in `init`:
+  the library's parallel product races (#9). Don't remove it.
 
 ## Current direction
 
