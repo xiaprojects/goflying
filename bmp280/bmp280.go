@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/kidoman/embd"
@@ -96,10 +97,14 @@ const (
 )
 
 type BMPData struct {
-	Temperature float64       // Temperature, degrees C
-	Pressure    float64       // Barometric pressure, hPa
-	Humidity    float64       // Relative humidity, percent; 0 if the chip has no humidity sensor (plain BMP280)
-	T           time.Duration // Time since the driver was started
+	Temperature float64 // Temperature, degrees C
+	Pressure    float64 // Barometric pressure, hPa
+	Humidity    float64 // Relative humidity, percent; 0 if the chip has no humidity sensor (plain BMP280)
+	// T is when the values were measured: the time of the last successful read,
+	// counted from the driver's start. It stops advancing while reads fail, so a
+	// consumer can tell a dead sensor from a live one; before the first successful
+	// read it is negative.
+	T time.Duration
 }
 
 type BMP280 struct {
@@ -122,9 +127,12 @@ type BMP280 struct {
 
 	T_fine int32
 
-	C      <-chan *BMPData
-	CBuf   <-chan *BMPData
-	cClose chan bool
+	C         <-chan *BMPData
+	CBuf      <-chan *BMPData
+	cC        chan *BMPData
+	cBuf      chan *BMPData
+	cClose    chan bool
+	closeOnce sync.Once // Close stops the read goroutine once
 }
 
 /*
@@ -191,15 +199,28 @@ func NewBMP280(i2cbus *embd.I2CBus, address, powerMode, standby, filter, tempRes
 	bmp.DigH = make(map[int]int32)
 	bmp.ReadCorrectionSettings()
 
-	go bmp.readSensor()
-	time.Sleep(ReadDelay)
+	bmp.start()
 	return
 }
 
-// Close closes the BMP280
+// start makes the channels, then starts the read goroutine, so that C, CBuf and
+// Close can be used as soon as it returns.
+func (bmp *BMP280) start() {
+	bmp.cC = make(chan *BMPData)
+	bmp.C = bmp.cC
+	bmp.cBuf = make(chan *BMPData, BufSize)
+	bmp.CBuf = bmp.cBuf
+	bmp.cClose = make(chan bool)
+	go bmp.readSensor()
+}
+
+// Close puts the chip to sleep and stops the read goroutine, which closes C and
+// CBuf. A second call returns at once.
 func (bmp *BMP280) Close() {
-	bmp.SetPowerMode(SleepMode)
-	bmp.cClose <- true
+	bmp.closeOnce.Do(func() {
+		bmp.SetPowerMode(SleepMode)
+		bmp.cClose <- true
+	})
 }
 
 func delayFromStandby(standby byte) (delay time.Duration) {
@@ -278,14 +299,9 @@ func (bmp *BMP280) readSensor() {
 		raw = make([]byte, 8) // press[3] + temp[3] + hum[2], contiguous from 0xF7
 	}
 
-	cC := make(chan *BMPData)
+	cC, cBuf := bmp.cC, bmp.cBuf
 	defer close(cC)
-	bmp.C = cC
-	cBuf := make(chan *BMPData, BufSize)
 	defer close(cBuf)
-	bmp.CBuf = cBuf
-	bmp.cClose = make(chan bool)
-	defer close(bmp.cClose)
 
 	clock := time.NewTicker(bmp.Delay)
 	//TODO westphae: use the clock to record actual time instead of a timer
@@ -303,12 +319,15 @@ func (bmp *BMP280) readSensor() {
 
 	for {
 		select {
-		case t = <-clock.C: // Read sensor data:
+		case tick := <-clock.C: // Read sensor data:
 			err = bmp.i2cReadBytes(RegisterPressDataMSB, raw)
 			if err != nil {
+				// Keep the last values and their time: T must not advance
+				// while the chip does not answer.
 				log.Printf("BMP280 Warning: error reading sensor data: %s", err)
 				continue
 			}
+			t = tick
 
 			raw_temp = (int32(raw[3]) << 12) + (int32(raw[4]) << 4) + (int32(raw[5]) >> 4) // combine 3 bytes  msb 12 bits left, lsb 4 bits left, xlsb 4 bits right
 
@@ -324,7 +343,7 @@ func (bmp *BMP280) readSensor() {
 		case cC <- makeBMPData(): // Send the latest values
 		case cBuf <- makeBMPData():
 		case <-bmp.cClose: // Stop the goroutine, ease up on the CPU
-			break
+			return
 		}
 	}
 }
@@ -546,7 +565,7 @@ func (bmp *BMP280) i2cWrite(register, value byte) (err error) {
 func (bmp *BMP280) i2cReadBytes(register byte, value []byte) (err error) {
 	errRead := (*bmp.i2cbus).ReadFromReg(bmp.address, register, value)
 	if errRead != nil {
-		err = fmt.Errorf("BMP280 Error reading from %X: %s", register, err)
+		err = fmt.Errorf("BMP280 Error reading from %X: %s", register, errRead)
 	}
 	return
 }
