@@ -46,9 +46,11 @@ I2C bus. Say so when a change touches those paths.
 
 Genuine unit tests (run anywhere): `ahrs/*_test.go` (quaternions, EKF Jacobians,
 KalmanAHRS/INSAHRS at-rest contract and aerobatic figures), `bmp280/test/bmp280_test.go`
-(compensation math), `mpu9250/*_test.go` and `icm20948/*_test.go` (on a fake
+(compensation math), `bmp280/bmp280_test.go` (fake bus: `BMPData.T` stops while reads
+fail, `Close`, #11), `mpu9250/*_test.go` and `icm20948/*_test.go` (on a fake
 `embd.I2CBus`: temperature formula, mag averaging, `CloseMPU`, I2C address).
-Coverage on 2026-12-09: 55% total — ahrs 84%, mpu9250 59%, icm20948 60%, bmp280 10%;
+Coverage on 2026-12-09: 55% total — ahrs 84%, mpu9250 59%, icm20948 60%, bmp280 10%
+(35% from 2026-12-12, #11);
 ahrsweb, gdl90Listener, sim untested.
 
 ## Key interfaces / contracts
