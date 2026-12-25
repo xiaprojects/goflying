@@ -399,6 +399,8 @@ func (mpu *ICM20948) readSensors() {
 			d.N = int(n + 0.5)
 			d.T = t
 			d.DT = t.Sub(t0)
+		} else if gaError != nil {
+			d.GAError = gaError // Every read since the last average failed
 		} else {
 			d.GAError = errors.New("ICM20948 Error: No new accel/gyro values")
 		}
@@ -409,61 +411,84 @@ func (mpu *ICM20948) readSensors() {
 			d.NM = int(nm + 0.5)
 			d.TM = tm
 			d.DTM = t.Sub(t0m)
+		} else if magError != nil {
+			d.MagError = magError
 		} else {
 			d.MagError = errors.New("ICM20948 Error: No new magnetometer values")
 		}
 		return &d
 	}
 
+	// readRegs reads every register of a sample.  It stops at the first error,
+	// so that a later good read cannot hide it.
+	readRegs := func(regMap map[*int16]byte) error {
+		for p, reg := range regMap {
+			v, err := mpu.i2cRead2(reg)
+			if err != nil {
+				return err
+			}
+			*p = v
+		}
+		return nil
+	}
+
 	for {
 		select {
-		case t = <-clock.C: // Read accel/gyro data:
-			for p, reg := range acRegMap {
-				*p, gaError = mpu.i2cRead2(reg)
-				if gaError != nil {
-					log.Println("ICM20948 Warning: error reading gyro/accel")
-				}
+		case now := <-clock.C: // Read accel/gyro data:
+			err := readRegs(acRegMap)
+			if err != nil && gaError == nil { // Log the start of a failure, not every sample of it
+				log.Printf("ICM20948 Warning: error reading gyro/accel: %s", err)
+			}
+			gaError = err
+			if gaError == nil {
+				t = now // T is the time of the last good sample
 			}
 			curdata = makeMPUData()
 			// Update accumulated values and increment count of gyro/accel readings.
 			// The magnetometer sums are the mag tick's alone: m1..m3 here are
 			// only its last sample, which nm does not count.
-			avg1 += float64(g1)
-			avg2 += float64(g2)
-			avg3 += float64(g3)
-			ava1 += float64(a1)
-			ava2 += float64(a2)
-			ava3 += float64(a3)
-			avtmp += float64(tmp)
-			n++
+			// A failed sample is not counted: it would average in as zeros (#12).
+			if gaError == nil {
+				avg1 += float64(g1)
+				avg2 += float64(g2)
+				avg3 += float64(g3)
+				ava1 += float64(a1)
+				ava2 += float64(a2)
+				ava3 += float64(a3)
+				avtmp += float64(tmp)
+				n++
+			}
 			select {
 			case cBuf <- curdata: // We update the buffer every time we read a new value.
 			default: // If buffer is full, remove oldest value and put in newest.
 				<-cBuf
 				cBuf <- curdata
 			}
-		case tm = <-clockMag.C: // Read magnetometer data:
+		case now := <-clockMag.C: // Read magnetometer data:
 			if mpu.enableMag {
 				// Set AK8963 to slave0 for reading
-				if err := mpu.i2cWrite(ICMREG_I2C_SLV0_ADDR, AK8963_I2C_ADDR|READ_FLAG); err != nil {
-					log.Printf("ICM20948 Error: couldn't set AK8963 address for reading: %s", err.Error())
-				}
+				err := mpu.i2cWrite(ICMREG_I2C_SLV0_ADDR, AK8963_I2C_ADDR|READ_FLAG)
 				//I2C slave 0 register address from where to begin data transfer
-				if err := mpu.i2cWrite(ICMREG_I2C_SLV0_REG, AK8963_HXL); err != nil {
-					log.Printf("ICM20948 Error: couldn't set AK8963 read register: %s", err.Error())
+				if err == nil {
+					err = mpu.i2cWrite(ICMREG_I2C_SLV0_REG, AK8963_HXL)
 				}
 				//Tell AK8963 that we will read 7 bytes
-				if err := mpu.i2cWrite(ICMREG_I2C_SLV0_CTRL, 0x87); err != nil {
-					log.Printf("ICM20948 Error: couldn't communicate with AK8963: %s", err.Error())
+				if err == nil {
+					err = mpu.i2cWrite(ICMREG_I2C_SLV0_CTRL, 0x87)
 				}
 
 				// Read the actual data
-				for p, reg := range magRegMap {
-					*p, magError = mpu.i2cRead2(reg)
-					if magError != nil {
-						log.Println("ICM20948 Warning: error reading magnetometer")
-					}
+				if err == nil {
+					err = readRegs(magRegMap)
 				}
+				if err != nil && magError == nil {
+					log.Printf("ICM20948 Warning: error reading magnetometer: %s", err)
+				}
+				magError = err
+				if magError != nil {
+					continue // Don't update the accumulated values
+				}
+				tm = now
 
 				// Test validity of magnetometer data
 				if (byte(m1&0xFF)&AKM_DATA_READY) == 0x00 && (byte(m1&0xFF)&AKM_DATA_OVERRUN) != 0x00 {
