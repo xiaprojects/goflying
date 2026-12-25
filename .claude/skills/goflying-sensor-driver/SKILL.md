@@ -36,8 +36,9 @@ description: How to add or change an I2C sensor driver in goflying (mpu9250, icm
 
 ## Calibration files
 
-`/etc/mpu9250cal.json` and `/etc/icm20948cal.json` (`mpuCalData` load/save) are read by
-stratux and roastbeef. Add fields only, never rename or remove one, and keep the JSON tags.
+`/etc/icm20948cal.json` (`mpuCalData` load/save) holds the accel/gyro bias; its magnetometer
+values are ignored, and `/etc/mpu9250cal.json` is no longer read (#13). Add fields only, never
+rename or remove one, and keep the JSON tags.
 `load()` failing falls back to `reset()`, so tests run without `/etc` files.
 
 ## Testing without hardware
@@ -51,8 +52,8 @@ dropped). Recipes:
 - **Address:** wrap `fakeBus` in a recorder that also implements `WriteToReg` (used by
   `memWrite`), and assert that every transaction hit the address. See
   `mpu9250/address_test.go`.
-- **Read loop:** build the struct literal, `mpuCalData.reset()`, `mpu.start()`, sleep
-  200 ms, then read `CAvg`. See `TestMagAverage` and `TestCloseMPU`.
+- **Read loop:** see `TestReadings` and `TestCloseMPU` in either driver; faults are in
+  `buserror_test.go`, `TestOverflow` and `TestStoppedMagIsNotCurrent`.
 - **Bosch compensation math:** feed the datasheet's worked example (`TestBMP280Math`).
 - A test that opens a real bus must skip off-Pi: `embd.NewI2CBus` panics on an unsupported host
   (see `openI2CBus` in `bmp280/test/bmp280_test.go`).

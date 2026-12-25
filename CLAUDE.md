@@ -48,7 +48,8 @@ Genuine unit tests (run anywhere): `ahrs/*_test.go` (quaternions, EKF Jacobians,
 KalmanAHRS/INSAHRS at-rest contract and aerobatic figures), `bmp280/test/bmp280_test.go`
 (compensation math), `bmp280/bmp280_test.go` (fake bus: `BMPData.T` stops while reads
 fail, `Close`, #11), `mpu9250/*_test.go` and `icm20948/*_test.go` (on a fake
-`embd.I2CBus`: temperature formula, mag averaging, `CloseMPU`, I2C address).
+`embd.I2CBus`: temperature formula, magnetometer output and faults, dead bus, `CloseMPU`,
+I2C address).
 Coverage on 2026-12-09: 55% total — ahrs 84%, mpu9250 59%, icm20948 60%, bmp280 10%
 (35% from 2026-12-12, #11);
 ahrsweb, gdl90Listener, sim untested.
@@ -79,9 +80,13 @@ ahrsweb, gdl90Listener, sim untested.
   0x1B/0x1C), so this hazard does not apply.
   Beware: `icm20948/dmp_constants.go` still carries copied-over MPU9250 masks
   (`BITS_FS_MASK`, `BITS_DLPF_CFG_MASK`) that are **wrong for the ICM20948** and unused.
-- **Calibration** persists as JSON on the Pi: `/etc/mpu9250cal.json`,
-  `/etc/icm20948cal.json` (see `mpuCalData` load/save). Preserve schema
-  compatibility — stratux/roastbeef reads these.
+- **Magnetometer output** (#13): `M1..M3` are µT on the **accelerometer's axes** on both chips,
+  so a consumer needs no axis mapping between them. Not current (not started, stopped,
+  overflow, bus lost) → `MagError`; `RestartMag` starts it again. An envelope calibration made
+  with v1.2.2 or older does not apply to this output.
+- **Calibration** persists as JSON on the Pi in `/etc/icm20948cal.json` (see `mpuCalData`
+  load/save): accel/gyro bias only, its magnetometer values are ignored. Preserve schema
+  compatibility. `/etc/mpu9250cal.json` is no longer read (#13).
 - `sim.Situation` interface — implement it to add a new test scenario.
 
 ## Conventions
