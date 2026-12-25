@@ -1,117 +1,374 @@
 package icm20948
 
 import (
-	"sync/atomic"
+	"errors"
+	"math"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/kidoman/embd"
 )
 
-// fakeBus is an I2C bus on which every register reads as regs[reg], or 0, and
-// writes are dropped; reads counts the reads.  The rest of embd.I2CBus is left
-// nil: the read loop does not use it.
-type fakeBus struct {
-	embd.I2CBus
-	regs  map[byte]uint16
-	reads int64
+// fakeChip imitates the parts of an ICM-20948 and its AK09916 magnetometer that the driver uses,
+// including the register banks.
+type fakeChip struct {
+	embd.I2CBus // unused methods
+	mu          sync.Mutex
+	bank        byte
+	icm         [4][256]byte
+	ak          [256]byte
+	mag         [3]int16 // counts, magnetometer axes
+	noMag, dead bool     // not fitted / not measuring until reset
+	busFail     bool
+	overflow    bool
+	wrongBank   int // reads of bank 0 data while another bank was selected
+	reads       int
 }
 
-func (b *fakeBus) ReadByteFromReg(addr, reg byte) (byte, error) {
-	atomic.AddInt64(&b.reads, 1)
-	return byte(b.regs[reg]), nil
+func newFake() *fakeChip {
+	f := &fakeChip{mag: [3]int16{100, 200, -300}}
+	f.reset()
+	return f
 }
-func (b *fakeBus) ReadWordFromReg(addr, reg byte) (uint16, error) {
-	atomic.AddInt64(&b.reads, 1)
-	return b.regs[reg], nil
-}
-func (b *fakeBus) WriteByteToReg(addr, reg, value byte) error { return nil }
 
-// The averaged magnetometer is the mean of the magnetometer samples since the
-// last read.  The gyro/accel tick used to add the last magnetometer sample to
-// the sums too, without counting it, so a constant field averaged to about
-// twice its value - 1.5 or 3 times in the windows where a gyro tick and its
-// magnetometer tick fell on either side of the read.
-func TestMagAverage(t *testing.T) {
-	bus := &fakeBus{regs: map[byte]uint16{
-		ICMREG_EXT_SENS_DATA_00: 256, // low byte 0: not flagged as an overrun
-		ICMREG_EXT_SENS_DATA_02: 512,
-		ICMREG_EXT_SENS_DATA_04: 768,
-	}}
-	mpu := &ICM20948{i2cbus: bus, sampleRate: 50, enableMag: true, mcal1: 1, mcal2: 1, mcal3: 1}
-	mpu.mpuCalData.reset()
-	mpu.start()
-	time.Sleep(200 * time.Millisecond) // let the read loop accumulate, as NewICM20948 waits
+func (f *fakeChip) reset() {
+	f.icm = [4][256]byte{}
+	f.bank = 0
+	// Accel 0, 0, +1 g at 4 g full scale; gyro 50, 0, 0 counts; temperature.
+	copy(f.icm[0][0x2D:], []byte{0, 0, 0, 0, 0x20, 0, 0, 50, 0, 0, 0, 0, 0, 10})
+	f.icm[0][0x05] = 0x40 // LP_CONFIG after reset
+}
+
+func (f *fakeChip) akRead(r byte) byte {
+	on := !f.dead && (f.ak[0x31] == 0x08 || f.ak[0x31] == 0x01)
+	switch {
+	case r == 0x01:
+		return 0x09
+	case r == 0x10 && on:
+		return 1
+	case r >= 0x11 && r <= 0x16 && on:
+		w := uint16(f.mag[(r-0x11)/2])
+		if r%2 == 1 {
+			return byte(w) // low byte first
+		}
+		return byte(w >> 8)
+	case r == 0x18 && f.overflow:
+		return 0x08
+	}
+	return f.ak[r]
+}
+
+// runMaster does what the ICM-20948's I2C master does at each sample.
+func (f *fakeChip) runMaster() {
+	b0, b3 := &f.icm[0], &f.icm[3]
+	if b0[0x03]&0x20 == 0 || f.noMag {
+		return
+	}
+	if c := b3[0x05]; c&0x80 != 0 && b3[0x03] == 0x8C {
+		for i := 0; i < int(c&0x0F); i++ {
+			b0[0x3B+i] = f.akRead(b3[0x04] + byte(i))
+		}
+	}
+}
+
+func (f *fakeChip) ReadFromReg(addr, reg byte, v []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reads++
+	if f.busFail {
+		return errors.New("bus error")
+	}
+	if addr == 0x0C {
+		if f.noMag || f.icm[0][0x0F]&2 == 0 || f.icm[0][0x03]&0x20 != 0 {
+			return errors.New("no device")
+		}
+		for i := range v {
+			v[i] = f.akRead(reg + byte(i))
+		}
+		if f.ak[0x31] == 0x01 && int(reg)+len(v) > 0x18 { // single measurement done: back to power-down
+			f.ak[0x31] = 0
+		}
+		return nil
+	}
+	if reg == 0x7F {
+		v[0] = f.bank << 4
+		return nil
+	}
+	if f.bank != 0 && (reg == 0x2D || reg == 0x3B) {
+		f.wrongBank++
+	}
+	if f.bank == 0 && reg == 0x3B {
+		f.runMaster()
+	}
+	copy(v, f.icm[f.bank][reg:])
+	return nil
+}
+
+func (f *fakeChip) ReadByteFromReg(addr, reg byte) (byte, error) {
+	var b [1]byte
+	err := f.ReadFromReg(addr, reg, b[:])
+	return b[0], err
+}
+
+func (f *fakeChip) ReadWordFromReg(addr, reg byte) (uint16, error) {
+	var b [2]byte
+	err := f.ReadFromReg(addr, reg, b[:])
+	return uint16(b[0])<<8 | uint16(b[1]), err
+}
+
+func (f *fakeChip) WriteByteToReg(addr, reg, v byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.busFail {
+		return errors.New("bus error")
+	}
+	if addr == 0x0C {
+		if f.noMag || f.icm[0][0x0F]&2 == 0 {
+			return errors.New("no device")
+		}
+		if reg == 0x32 && v == 1 {
+			f.dead = false
+			f.ak[0x31] = 0
+			return nil
+		}
+		f.ak[reg] = v
+		return nil
+	}
+	switch {
+	case reg == 0x7F:
+		f.bank = v >> 4 & 3
+	case f.bank == 0 && reg == 0x06 && v&0x80 != 0:
+		f.reset()
+	default:
+		f.icm[f.bank][reg] = v
+	}
+	return nil
+}
+
+func (f *fakeChip) WriteToReg(addr, reg byte, v []byte) error { return nil }
+
+func (f *fakeChip) set(fn func()) { f.mu.Lock(); fn(); f.mu.Unlock() }
+
+func start(t *testing.T, f *fakeChip) *ICM20948 {
+	t.Helper()
+	var bus embd.I2CBus = f
+	mpu, err := NewICM20948(&bus, 250, 4, 50, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mpu
+}
+
+// next discards the running average and returns one made only from new readings.
+func next(mpu *ICM20948) *MPUData {
 	<-mpu.CAvg
+	time.Sleep(100 * time.Millisecond)
+	return <-mpu.CAvg
+}
 
-	windows := 0
-	for i := 0; i < 20; i++ {
-		time.Sleep(50 * time.Millisecond) // stratux polls at 20 Hz
-		d := <-mpu.CAvg
-		if d.NM == 0 {
-			continue
-		}
-		windows++
-		if d.M1 != 256 || d.M2 != 512 || d.M3 != 768 {
-			t.Errorf("window %d: %d gyro and %d mag samples averaged to %.1f %.1f %.1f, want 256 512 768",
-				i, d.N, d.NM, d.M1, d.M2, d.M3)
-		}
-	}
-	if windows == 0 {
-		t.Fatal("no window had a magnetometer sample")
+func near(t *testing.T, name string, got, want float64) {
+	t.Helper()
+	if math.Abs(got-want) > 0.03 {
+		t.Errorf("%s = %.3f, want %.3f", name, got, want)
 	}
 }
 
-// CloseMPU stops the read goroutine: no bus traffic once it has returned, the
-// channels close, and a second call returns.  The loop used to break out of its
-// select only, so it went on polling the bus and serving CAvg after the close.
-func TestCloseMPU(t *testing.T) {
-	bus := &fakeBus{}
-	mpu := &ICM20948{i2cbus: bus, sampleRate: 50, enableMag: true, mcal1: 1, mcal2: 1, mcal3: 1}
-	mpu.mpuCalData.reset()
-	mpu.start()
-	time.Sleep(200 * time.Millisecond) // let the read loop accumulate, as NewICM20948 waits
-	<-mpu.CAvg
-
-	mpu.CloseMPU()
-	reads := atomic.LoadInt64(&bus.reads)
-	select {
-	case d, ok := <-mpu.CAvg:
-		if ok {
-			t.Fatalf("CAvg still delivers after CloseMPU: %d gyro samples", d.N)
+func TestReadings(t *testing.T) {
+	f := newFake()
+	mpu := start(t, f)
+	defer mpu.CloseMPU()
+	d := next(mpu)
+	if d.GAError != nil || d.MagError != nil {
+		t.Fatal(d.GAError, d.MagError)
+	}
+	// Counts 100, 200, -300 at 0.15 uT, with Y and Z reversed.
+	near(t, "M1", d.M1, 15)
+	near(t, "M2", d.M2, -30)
+	near(t, "M3", d.M3, 45)
+	near(t, "A3", d.A3, 8192*4.0/32767)
+	near(t, "G1", d.G1, 50*250.0/32767)
+	if c := <-mpu.C; math.Abs(c.M2+30) > 0.03 {
+		t.Errorf("current M2 = %.3f", c.M2)
+	}
+	if !mpu.MagReady() {
+		t.Error("MagReady false")
+	}
+	f.set(func() {
+		if f.icm[0][0x0F]&2 == 0 || f.icm[0][0x03]&0x20 != 0 {
+			t.Errorf("want bypass on and the relay off: INT_PIN_CFG %#x, USER_CTRL %#x", f.icm[0][0x0F], f.icm[0][0x03])
 		}
-	case <-time.After(time.Second):
-		t.Fatal("CAvg neither delivers nor closes after CloseMPU")
-	}
-	time.Sleep(100 * time.Millisecond) // five sample periods
-	if n := atomic.LoadInt64(&bus.reads) - reads; n != 0 {
-		t.Errorf("%d bus reads after CloseMPU returned", n)
-	}
+		if f.bank != 0 {
+			t.Error("left in bank", f.bank)
+		}
+	})
+}
 
-	done := make(chan struct{})
-	go func() { mpu.CloseMPU(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("a second CloseMPU blocks")
+// The filter used to be OR-ed onto the old setting, so a second call couldn't change it.
+func TestFilterCanChange(t *testing.T) {
+	f := newFake()
+	mpu := start(t, f)
+	defer mpu.CloseMPU()
+	mpu.SetGyroLPF(25)
+	mpu.SetAccelLPF(25)
+	f.set(func() {
+		if g := f.icm[2][0x01]; g != BITS_DLPF_GYRO_CFG_24HZ|BITS_FS_250DPS {
+			t.Errorf("GYRO_CONFIG %#x", g)
+		}
+		if a := f.icm[2][0x14]; a != BITS_DLPF_ACCEL_CFG_24HZ|BITS_FS_4G {
+			t.Errorf("ACCEL_CONFIG %#x", a)
+		}
+	})
+}
+
+// Changing settings while the driver reads must not make it read data registers in the wrong bank.
+func TestBanksWhileRunning(t *testing.T) {
+	f := newFake()
+	mpu := start(t, f)
+	defer mpu.CloseMPU()
+	stop := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(stop) {
+		mpu.SetGyroLPF(25)
+		mpu.SetAccelLPF(25)
+	}
+	f.set(func() {
+		if f.wrongBank != 0 {
+			t.Errorf("%d reads in the wrong bank", f.wrongBank)
+		}
+	})
+	if d := next(mpu); d.GAError != nil {
+		t.Error(d.GAError)
 	}
 }
 
-// The channels exist once start returns, with no wait: the caller and
-// CloseMPU use them straight away.  readSensors used to make them itself, so
-// a caller that did not sleep long enough read nil channels, and blocked on
-// them forever (#8; go test -race reported the unsynchronised write).
-func TestChannelsReadyOnStart(t *testing.T) {
-	mpu := &ICM20948{i2cbus: &fakeBus{}, sampleRate: 50, mcal1: 1, mcal2: 1, mcal3: 1}
-	mpu.mpuCalData.reset()
-	mpu.start()
-	if mpu.C == nil || mpu.CAvg == nil || mpu.CBuf == nil || mpu.cClose == nil {
-		t.Fatal("a channel is nil after start")
+func TestMagRestart(t *testing.T) {
+	f := newFake()
+	mpu := start(t, f)
+	defer mpu.CloseMPU()
+	f.set(func() { f.dead = true })
+	time.Sleep(50 * time.Millisecond)
+	d := next(mpu)
+	if d.MagError == nil || d.GAError != nil {
+		t.Error("dead magnetometer: want only a magnetometer error, got", d.MagError, d.GAError)
 	}
-	select {
-	case <-mpu.C:
-	case <-time.After(time.Second):
-		t.Fatal("C delivers nothing within 1 s of start")
+	if err := mpu.RestartMag(); err != nil {
+		t.Fatal(err)
 	}
+	d = next(mpu)
+	if d.MagError != nil {
+		t.Error("after restart:", d.MagError)
+	}
+	near(t, "M3", d.M3, 45)
+}
+
+func TestNoMagnetometer(t *testing.T) {
+	f := newFake()
+	f.noMag = true
+	mpu := start(t, f)
+	defer mpu.CloseMPU()
+	d := next(mpu)
+	if d.GAError != nil || d.MagError == nil {
+		t.Error("want working gyro/accel and a magnetometer error, got", d.GAError, d.MagError)
+	}
+	t.Log(d.MagError)
+	if mpu.MagReady() {
+		t.Error("MagReady true")
+	}
+	if mpu.RestartMag() == nil {
+		t.Error("restart should fail")
+	}
+}
+
+func TestOverflow(t *testing.T) {
+	f := newFake()
+	mpu := start(t, f)
+	defer mpu.CloseMPU()
+	f.set(func() { f.overflow = true })
+	if d := next(mpu); d.MagError == nil {
+		t.Error("overflow not reported")
+	}
+}
+
+func TestBusError(t *testing.T) {
+	f := newFake()
+	mpu := start(t, f)
+	defer mpu.CloseMPU()
+	f.set(func() { f.busFail = true })
+	if d := next(mpu); d.GAError == nil || d.MagError == nil {
+		t.Error("bus failure not reported")
+	}
+	f.set(func() { f.busFail = false })
+	d := next(mpu)
+	if d.GAError != nil || d.MagError != nil {
+		t.Error("no recovery:", d.GAError, d.MagError)
+	}
+}
+
+func TestClose(t *testing.T) {
+	f := newFake()
+	mpu := start(t, f)
 	mpu.CloseMPU()
+	var n int
+	f.set(func() { n = f.reads })
+	time.Sleep(100 * time.Millisecond)
+	f.set(func() {
+		if f.reads != n {
+			t.Error("still polling after CloseMPU")
+		}
+	})
+	mpu.CloseMPU()
+	if mpu.RestartMag() == nil {
+		t.Error("restart after close should fail")
+	}
+}
+
+// The magnetometer on the first real board fell asleep by itself. The driver must keep getting readings.
+func TestMagFallsAsleep(t *testing.T) {
+	f := newFake()
+	mpu := start(t, f)
+	defer mpu.CloseMPU()
+	for i := 0; i < 5; i++ {
+		f.set(func() { f.ak[0x31] = 0 })
+		d := next(mpu)
+		if d.MagError != nil || d.NM == 0 {
+			t.Fatal("after falling asleep:", d.MagError, d.NM)
+		}
+		near(t, "M1", d.M1, 15)
+	}
+}
+
+// A magnetometer that answers but never has new data is an error in C too, not its last value for ever.
+func TestStoppedMagIsNotCurrent(t *testing.T) {
+	f := newFake()
+	mpu := start(t, f)
+	defer mpu.CloseMPU()
+	f.set(func() { f.dead = true })
+	time.Sleep(magStaleAfter + 100*time.Millisecond)
+	if c := <-mpu.C; c.NM != 0 || c.MagError == nil || c.GAError != nil {
+		t.Errorf("stopped magnetometer: NM=%d MagError=%v GAError=%v", c.NM, c.MagError, c.GAError)
+	}
+	f.set(func() { f.dead = false })
+	time.Sleep(100 * time.Millisecond)
+	if c := <-mpu.C; c.NM != 1 || c.MagError != nil {
+		t.Errorf("after it starts again: NM=%d MagError=%v", c.NM, c.MagError)
+	}
+}
+
+// GYRO_CONFIG_1 and ACCEL_CONFIG hold the range and the filter: changing the range keeps the filter.
+func TestRangeKeepsFilter(t *testing.T) {
+	f := newFake()
+	mpu := start(t, f)
+	defer mpu.CloseMPU()
+	mpu.SetGyroLPF(25)
+	mpu.SetAccelLPF(25)
+	mpu.SetGyroSensitivity(500)
+	mpu.SetAccelSensitivity(8)
+	f.set(func() {
+		if g := f.icm[2][0x01]; g != BITS_DLPF_GYRO_CFG_24HZ|BITS_FS_500DPS {
+			t.Errorf("GYRO_CONFIG %#x", g)
+		}
+		if a := f.icm[2][0x14]; a != BITS_DLPF_ACCEL_CFG_24HZ|BITS_FS_8G {
+			t.Errorf("ACCEL_CONFIG %#x", a)
+		}
+	})
 }

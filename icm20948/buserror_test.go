@@ -44,6 +44,20 @@ func (b *failBus) ReadWordFromReg(addr, reg byte) (uint16, error) {
 	return 0x0100, nil
 }
 
+// ReadFromReg reads a block, which fails if any register in it is bad.  The
+// magnetometer's ready flag is set, and its overflow flag is not.
+func (b *failBus) ReadFromReg(addr, reg byte, v []byte) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i := range v {
+		if b.dead || b.bad[reg+byte(i)] {
+			return errTestBus
+		}
+		v[i] = byte(1 - i%2) // 0x0100, high byte first
+	}
+	return nil
+}
+
 func (b *failBus) WriteByteToReg(addr, reg, value byte) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -55,7 +69,7 @@ func (b *failBus) WriteByteToReg(addr, reg, value byte) error {
 
 func startFailBus(t *testing.T) (*failBus, *ICM20948) {
 	bus := &failBus{}
-	mpu := &ICM20948{i2cbus: bus, sampleRate: 50, enableMag: true, mcal1: 1, mcal2: 1, mcal3: 1, scaleGyro: 1, scaleAccel: 1}
+	mpu := &ICM20948{i2cbus: bus, sampleRate: 50, enableMag: true, scaleGyro: 1, scaleAccel: 1}
 	mpu.mpuCalData.reset()
 	mpu.start()
 	t.Cleanup(mpu.CloseMPU)
@@ -75,7 +89,7 @@ func checkGood(t *testing.T, when string, d *MPUData) {
 	if d.GAError != nil || d.MagError != nil || d.N == 0 || d.NM == 0 {
 		t.Fatalf("%s: N=%d NM=%d GAError=%v MagError=%v, want samples and no error", when, d.N, d.NM, d.GAError, d.MagError)
 	}
-	for _, v := range []float64{d.G1, d.G2, d.G3, d.A1, d.A2, d.A3, d.M1, d.M2, d.M3} {
+	for _, v := range []float64{d.G1, d.G2, d.G3, d.A1, d.A2, d.A3} {
 		if v != 256 {
 			t.Fatalf("%s: averaged %+v, want 256 on every axis", when, *d)
 		}
@@ -130,7 +144,7 @@ func TestOneBadRegister(t *testing.T) {
 			t.Errorf("register 0x%02X bad: N=%d GAError=%v MagError=%v, want only a gyro/accel error", reg, d.N, d.GAError, d.MagError)
 		}
 	}
-	bus.set(false, ICMREG_EXT_SENS_DATA_02)
+	bus.set(false, AK09916HXL)
 	if d := window(mpu); d.NM != 0 || d.MagError == nil || d.GAError != nil {
 		t.Errorf("magnetometer register bad: NM=%d MagError=%v GAError=%v, want only a magnetometer error", d.NM, d.MagError, d.GAError)
 	}

@@ -31,6 +31,10 @@ func (b *addrBus) ReadWordFromReg(addr, reg byte) (uint16, error) {
 	b.record(addr)
 	return b.fakeBus.ReadWordFromReg(addr, reg)
 }
+func (b *addrBus) ReadFromReg(addr, reg byte, v []byte) error {
+	b.record(addr)
+	return b.fakeBus.ReadFromReg(addr, reg, v)
+}
 func (b *addrBus) WriteByteToReg(addr, reg, value byte) error {
 	b.record(addr)
 	return nil

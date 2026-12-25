@@ -103,22 +103,31 @@ All communication is via channels.
 type ICM20948 struct {
 	i2cbus                embd.I2CBus
 	address               byte    // I2C address; 0 means MPU_ADDRESS (0x68)
+	polling               bool    // Set once the polling loop has started; from then on only the loop talks to the chip
 	scaleGyro, scaleAccel float64 // Max sensor reading for value 2**15-1
 	sampleRate            int
 	enableMag             bool
+	magErr                error // Why the magnetometer isn't running; nil if it is
+	muMag                 sync.Mutex
+	magReady              bool
 	mpuCalData
-	mcal1, mcal2, mcal3 float64         // Hardware magnetometer calibration values, uT
-	C                   <-chan *MPUData // Current instantaneous sensor values
-	CAvg                <-chan *MPUData // Average sensor values (since CAvg last read)
-	CBuf                <-chan *MPUData // Buffer of instantaneous sensor values
-	cC, cAvg, cBuf      chan *MPUData   // The send side of C, CAvg and CBuf, made by start
-	cClose              chan bool       // Turn off MPU polling
-	closeOnce           sync.Once       // CloseMPU stops the read goroutine once
+	C              <-chan *MPUData // Current instantaneous sensor values
+	CAvg           <-chan *MPUData // Average sensor values (since CAvg last read)
+	CBuf           <-chan *MPUData // Buffer of instantaneous sensor values
+	cC, cAvg, cBuf chan *MPUData
+	cMagRestart    chan chan error // Requests to set up the magnetometer again
+	cRequest       chan request    // Settings changes, carried out by the polling loop between readings
+	cClose         chan struct{}   // Closed to stop polling
+	cDone          chan struct{}   // Closed when polling has stopped
+	closeOnce      sync.Once
 }
 
 /*
 NewICM20948 creates a new ICM20948 object according to the supplied parameters.  If there is no ICM20948 available or there
 is an error creating the object, an error is returned.
+
+A magnetometer that doesn't start is not an error here, because the gyro and accelerometer are still useful. It is
+reported in MagError with every reading, and RestartMag tries again.
 */
 func NewICM20948(i2cbus *embd.I2CBus, sensitivityGyro, sensitivityAccel, sampleRate int, enableMag bool, applyHWOffsets bool) (*ICM20948, error) {
 	return NewICM20948At(i2cbus, MPU_ADDRESS, sensitivityGyro, sensitivityAccel, sampleRate, enableMag, applyHWOffsets)
@@ -134,7 +143,7 @@ func NewICM20948At(i2cbus *embd.I2CBus, address byte, sensitivityGyro, sensitivi
 	}
 
 	mpu.sampleRate = sampleRate
-	mpu.enableMag = false //FIXME: enableMag. Always disabling magnetometer now.
+	mpu.enableMag = enableMag
 
 	mpu.i2cbus = *i2cbus
 
@@ -155,14 +164,6 @@ func NewICM20948At(i2cbus *embd.I2CBus, address byte, sensitivityGyro, sensitivi
 		return nil, errors.New("Error waking ICM20948")
 	}
 
-	// Note: inv_mpu.c sets some registers here to allocate 1kB to the FIFO buffer and 3kB to the DMP.
-	// It doesn't seem to be supported in the 1.6 version of the register map and we're not using FIFO anyway,
-	// so we skip this.
-	// Don't let FIFO overwrite DMP data
-	//if err := mpu.i2cWrite(ICMREG_ACCEL_CONFIG_2, BIT_FIFO_SIZE_1024|0x8); err != nil {
-	//	return nil, errors.New("Error setting up ICM20948")
-	//}
-
 	// Set Gyro and Accel sensitivities
 	if err := mpu.SetGyroSensitivity(sensitivityGyro); err != nil {
 		log.Println(err)
@@ -173,23 +174,15 @@ func NewICM20948At(i2cbus *embd.I2CBus, address byte, sensitivityGyro, sensitivi
 	}
 
 	sampRate := byte(1125/mpu.sampleRate - 1)
-
-	// Set the gyro and accel low pass filters to half the sample rate (Nyquist),
-	// for anti-aliasing.
-	// NOTE: SetGyroLPF/SetAccelLPF take a cutoff frequency in Hz, NOT the
-	// sample rate divider. Passing the divider here (the old behaviour) selected
-	// the narrowest 6 Hz / 5 Hz filters at every realistic sample rate, which
-	// added several hundred ms of group delay to the attitude solution.
-	lpf := mpu.sampleRate / 2
-	if lpf > math.MaxUint8 {
-		lpf = math.MaxUint8 // The widest DLPF is already selected well below this.
-	}
-
-	if err := mpu.SetGyroLPF(byte(lpf)); err != nil {
+	// The filters take a frequency in Hz, not the rate divider.
+	halfRate := byte(math.Min(float64(mpu.sampleRate)/2, 255))
+	// Default: Set Gyro LPF to half of sample rate
+	if err := mpu.SetGyroLPF(halfRate); err != nil {
 		return nil, err
 	}
 
-	if err := mpu.SetAccelLPF(byte(lpf)); err != nil {
+	// Default: Set Accel LPF to half of sample rate
+	if err := mpu.SetAccelLPF(halfRate); err != nil {
 		return nil, err
 	}
 
@@ -202,72 +195,6 @@ func NewICM20948At(i2cbus *embd.I2CBus, address byte, sensitivityGyro, sensitivi
 		return nil, err
 	}
 
-	// Turn off FIFO buffer. Not necessary - default off.
-
-	// Turn off interrupts. Not necessary - default off.
-
-	//FIXME. Mag reading not set up.
-	// Set up magnetometer
-	/*
-		if mpu.enableMag {
-			if err := mpu.ReadMagCalibration(); err != nil {
-				return nil, errors.New("Error reading calibration from magnetometer")
-			}
-
-			// Set up AK8963 master mode, master clock and ES bit
-			if err := mpu.i2cWrite(ICMREG_I2C_MST_CTRL, 0x40); err != nil {
-				return nil, errors.New("Error setting up AK8963")
-			}
-			// Slave 0 reads from AK8963
-			if err := mpu.i2cWrite(ICMREG_I2C_SLV0_ADDR, BIT_I2C_READ|AK8963_I2C_ADDR); err != nil {
-				return nil, errors.New("Error setting up AK8963")
-			}
-			// Compass reads start at this register
-			if err := mpu.i2cWrite(ICMREG_I2C_SLV0_REG, AK8963_ST1); err != nil {
-				return nil, errors.New("Error setting up AK8963")
-			}
-			// Enable 8-byte reads on slave 0
-			if err := mpu.i2cWrite(ICMREG_I2C_SLV0_CTRL, BIT_SLAVE_EN|8); err != nil {
-				return nil, errors.New("Error setting up AK8963")
-			}
-			// Slave 1 can change AK8963 measurement mode
-			if err := mpu.i2cWrite(ICMREG_I2C_SLV1_ADDR, AK8963_I2C_ADDR); err != nil {
-				return nil, errors.New("Error setting up AK8963")
-			}
-			if err := mpu.i2cWrite(ICMREG_I2C_SLV1_REG, AK8963_CNTL1); err != nil {
-				return nil, errors.New("Error setting up AK8963")
-			}
-			// Enable 1-byte reads on slave 1
-			if err := mpu.i2cWrite(ICMREG_I2C_SLV1_CTRL, BIT_SLAVE_EN|1); err != nil {
-				return nil, errors.New("Error setting up AK8963")
-			}
-			// Set slave 1 data
-			if err := mpu.i2cWrite(ICMREG_I2C_SLV1_DO, AKM_SINGLE_MEASUREMENT); err != nil {
-				return nil, errors.New("Error setting up AK8963")
-			}
-			// Triggers slave 0 and 1 actions at each sample
-			if err := mpu.i2cWrite(ICMREG_I2C_MST_DELAY_CTRL, 0x03); err != nil {
-				return nil, errors.New("Error setting up AK8963")
-			}
-
-			// Set AK8963 sample rate to same as gyro/accel sample rate, up to max
-			var ak8963Rate byte
-			if mpu.sampleRate < AK8963_MAX_SAMPLE_RATE {
-				ak8963Rate = 0
-			} else {
-				ak8963Rate = byte(mpu.sampleRate/AK8963_MAX_SAMPLE_RATE - 1)
-			}
-
-			// Not so sure of this one--I2C Slave 4??!
-			if err := mpu.i2cWrite(ICMREG_I2C_SLV4_CTRL, ak8963Rate); err != nil {
-				return nil, errors.New("Error setting up AK8963")
-			}
-
-			time.Sleep(100 * time.Millisecond) // Make sure mag is ready
-		}
-	*/
-	// Set clock source to PLL. Not necessary - default "auto select" (PLL when ready).
-
 	if applyHWOffsets {
 		if err := mpu.ReadAccelBias(sensitivityAccel); err != nil {
 			return nil, err
@@ -277,11 +204,13 @@ func NewICM20948At(i2cbus *embd.I2CBus, address byte, sensitivityGyro, sensitivi
 		}
 	}
 
-	// Usually we don't want the automatic gyro bias compensation - it pollutes the gyro in a non-inertial frame.
-	/*	if err := mpu.EnableGyroBiasCal(false); err != nil {
-			return nil, err
+	// Set up magnetometer
+	if mpu.enableMag {
+		if mpu.magErr = mpu.setupMag(); mpu.magErr != nil {
+			log.Println(mpu.magErr)
 		}
-	*/
+	}
+
 	mpu.start()
 
 	// Give the IMU time to fully initialize and then clear out any bad values from the averages.
@@ -291,89 +220,84 @@ func NewICM20948At(i2cbus *embd.I2CBus, address byte, sensitivityGyro, sensitivi
 	return mpu, nil
 }
 
-// start makes the channels and then starts readSensors, so that they exist
-// before NewICM20948 returns and the caller's reads of C, CAvg and CBuf, and
-// CloseMPU's send on cClose, happen after they were set (#8).
+// start makes the channels, then starts readSensors (#8).
 func (mpu *ICM20948) start() {
 	mpu.cC = make(chan *MPUData)
 	mpu.cAvg = make(chan *MPUData)
 	mpu.cBuf = make(chan *MPUData, bufSize)
 	mpu.C, mpu.CAvg, mpu.CBuf = mpu.cC, mpu.cAvg, mpu.cBuf
-	mpu.cClose = make(chan bool)
+	mpu.cMagRestart = make(chan chan error)
+	mpu.cClose = make(chan struct{})
+	mpu.cDone = make(chan struct{})
+	mpu.cRequest = make(chan request)
+
+	mpu.polling = true
 	go mpu.readSensors()
 }
+
+// readGyroAccel reads all accelerometer, gyro and temperature registers at once, so they are from the same sample.
+func (mpu *ICM20948) readGyroAccel() (g, a [3]int16, tmp int16, err error) {
+	var b [14]byte // accel X Y Z, gyro X Y Z, temperature; high byte first
+	err = mpu.i2cbus.ReadFromReg(mpu.addr(), ICMREG_ACCEL_XOUT_H, b[:])
+	if err != nil {
+		err = fmt.Errorf("ICM20948 Error: couldn't read gyro/accel: %v", err)
+		return
+	}
+	for i := range a {
+		a[i] = word(b[2*i:])
+		g[i] = word(b[6+2*i:])
+	}
+	tmp = word(b[12:])
+	return
+}
+
+func word(b []byte) int16 { return int16(uint16(b[0])<<8 | uint16(b[1])) }
 
 // readSensors polls the gyro, accelerometer and magnetometer sensors as well as the die temperature.
 // Communication is via channels.
 func (mpu *ICM20948) readSensors() {
 	var (
-		g1, g2, g3, a1, a2, a3, m1, m2, m3, m4, tmp int16   // Current values
-		avg1, avg2, avg3, ava1, ava2, ava3, avtmp   float64 // Accumulators for averages
-		avm1, avm2, avm3                            int32
-		n, nm                                       float64
-		gaError, magError                           error
-		t0, t, t0m, tm                              time.Time
-		magSampleRate                               int
-		curdata                                     *MPUData
+		g, a, m       [3]int16 // Current values
+		tmp           int16
+		avg, ava, avm [3]float64 // Totals since the averages were last read
+		avtmp         float64
+		n, nm         float64 // Number of readings in the totals
+		gaError       error
+		magError      = mpu.magErr
+		t, tm         time.Time
+		t0, t0m       = time.Now(), time.Now()
+		lastMag       = time.Now() // Last new magnetometer measurement, or the start
+		curdata       = &MPUData{GAError: errors.New("ICM20948 Error: no data yet")}
 	)
 
-	//FIXME: Temporary (testing).
-	//	mpu.setRegBank(2)
-	//	mpu.i2cWrite(ICMREG_TEMP_CONFIG, 0x04)
-	//	mpu.setRegBank(0)
+	defer close(mpu.cDone)
+	defer close(mpu.cC)
+	defer close(mpu.cAvg)
+	defer close(mpu.cBuf)
 
-	acRegMap := map[*int16]byte{
-		&g1: ICMREG_GYRO_XOUT_H, &g2: ICMREG_GYRO_YOUT_H, &g3: ICMREG_GYRO_ZOUT_H,
-		&a1: ICMREG_ACCEL_XOUT_H, &a2: ICMREG_ACCEL_YOUT_H, &a3: ICMREG_ACCEL_ZOUT_H,
-		&tmp: ICMREG_TEMP_OUT_H,
-	}
-	magRegMap := map[*int16]byte{
-		&m1: ICMREG_EXT_SENS_DATA_00, &m2: ICMREG_EXT_SENS_DATA_02, &m3: ICMREG_EXT_SENS_DATA_04, &m4: ICMREG_EXT_SENS_DATA_06,
-	}
-
-	if mpu.sampleRate > 100 {
-		magSampleRate = 100
-	} else {
-		magSampleRate = mpu.sampleRate
-	}
-
-	// The channels were made by start before this goroutine began (#8).
-	cC, cAvg, cBuf := mpu.cC, mpu.cAvg, mpu.cBuf
-	defer close(cC)
-	defer close(cAvg)
-	defer close(cBuf)
-	defer close(mpu.cClose)
+	// The magnetometer is read as fast as it can measure, whatever the gyro's rate: each reading is noisy
+	// (the fan's rotor adds to it), and more of them in each average means less noise.
+	magSampleRate := ak09916MaxRate
 
 	clock := time.NewTicker(time.Duration(int(1125.0/float32(mpu.sampleRate)+0.5)) * time.Millisecond)
-	//TODO westphae: use the clock to record actual time instead of a timer
 	defer clock.Stop()
-
 	clockMag := time.NewTicker(time.Duration(int(1125.0/float32(magSampleRate)+0.5)) * time.Millisecond)
 	defer clockMag.Stop()
-	t0 = time.Now()
-	t0m = time.Now()
 
 	makeMPUData := func() *MPUData {
-		mm1 := float64(m1)*mpu.mcal1 - mpu.M01
-		mm2 := float64(m2)*mpu.mcal2 - mpu.M02
-		mm3 := float64(m3)*mpu.mcal3 - mpu.M03
-		//		fmt.Printf("a1=%d,a2=%d,a3=%d\n", a1, a2, a3)
 		d := MPUData{
-			G1:      (float64(g1) - mpu.G01) * mpu.scaleGyro,
-			G2:      (float64(g2) - mpu.G02) * mpu.scaleGyro,
-			G3:      (float64(g3) - mpu.G03) * mpu.scaleGyro,
-			A1:      (float64(a1) - mpu.A01) * mpu.scaleAccel,
-			A2:      (float64(a2) - mpu.A02) * mpu.scaleAccel,
-			A3:      (float64(a3) - mpu.A03) * mpu.scaleAccel,
-			M1:      mpu.Ms11*mm1 + mpu.Ms12*mm2 + mpu.Ms13*mm3,
-			M2:      mpu.Ms21*mm1 + mpu.Ms22*mm2 + mpu.Ms23*mm3,
-			M3:      mpu.Ms31*mm1 + mpu.Ms32*mm2 + mpu.Ms33*mm3,
+			G1:      (float64(g[0]) - mpu.G01) * mpu.scaleGyro,
+			G2:      (float64(g[1]) - mpu.G02) * mpu.scaleGyro,
+			G3:      (float64(g[2]) - mpu.G03) * mpu.scaleGyro,
+			A1:      (float64(a[0]) - mpu.A01) * mpu.scaleAccel,
+			A2:      (float64(a[1]) - mpu.A02) * mpu.scaleAccel,
+			A3:      (float64(a[2]) - mpu.A03) * mpu.scaleAccel,
 			Temp:    float64(tmp)/333.87 + 21.0,
 			GAError: gaError, MagError: magError,
 			N: 1, NM: 1,
 			T: t, TM: tm,
-			DT: time.Duration(0), DTM: time.Duration(0),
 		}
+		d.M1, d.M2, d.M3 = alignMag(float64(m[0]), float64(m[1]), float64(m[2]))
 		if gaError != nil {
 			d.N = 0
 		}
@@ -383,158 +307,141 @@ func (mpu *ICM20948) readSensors() {
 		return &d
 	}
 
+	// The averages cover the time since they were last read. n and nm are 0 if there has been no good
+	// reading in that time.
 	makeAvgMPUData := func() *MPUData {
-		mm1 := float64(avm1)*mpu.mcal1/nm - mpu.M01
-		mm2 := float64(avm2)*mpu.mcal2/nm - mpu.M02
-		mm3 := float64(avm3)*mpu.mcal3/nm - mpu.M03
 		d := MPUData{}
-		if n > 0.5 {
-			d.G1 = (avg1/n - mpu.G01) * mpu.scaleGyro
-			d.G2 = (avg2/n - mpu.G02) * mpu.scaleGyro
-			d.G3 = (avg3/n - mpu.G03) * mpu.scaleGyro
-			d.A1 = (ava1/n - mpu.A01) * mpu.scaleAccel
-			d.A2 = (ava2/n - mpu.A02) * mpu.scaleAccel
-			d.A3 = (ava3/n - mpu.A03) * mpu.scaleAccel
-			d.Temp = (float64(avtmp)/n)/333.87 + 21.0
+		if n > 0 {
+			d.G1 = (avg[0]/n - mpu.G01) * mpu.scaleGyro
+			d.G2 = (avg[1]/n - mpu.G02) * mpu.scaleGyro
+			d.G3 = (avg[2]/n - mpu.G03) * mpu.scaleGyro
+			d.A1 = (ava[0]/n - mpu.A01) * mpu.scaleAccel
+			d.A2 = (ava[1]/n - mpu.A02) * mpu.scaleAccel
+			d.A3 = (ava[2]/n - mpu.A03) * mpu.scaleAccel
+			d.Temp = (avtmp/n)/333.87 + 21.0
 			d.N = int(n + 0.5)
 			d.T = t
 			d.DT = t.Sub(t0)
-		} else if gaError != nil {
-			d.GAError = gaError // Every read since the last average failed
-		} else {
+		} else if d.GAError = gaError; d.GAError == nil {
 			d.GAError = errors.New("ICM20948 Error: No new accel/gyro values")
 		}
 		if nm > 0 {
-			d.M1 = mpu.Ms11*mm1 + mpu.Ms12*mm2 + mpu.Ms13*mm3
-			d.M2 = mpu.Ms21*mm1 + mpu.Ms22*mm2 + mpu.Ms23*mm3
-			d.M3 = mpu.Ms31*mm1 + mpu.Ms32*mm2 + mpu.Ms33*mm3
+			d.M1, d.M2, d.M3 = alignMag(avm[0]/nm, avm[1]/nm, avm[2]/nm)
 			d.NM = int(nm + 0.5)
 			d.TM = tm
-			d.DTM = t.Sub(t0m)
-		} else if magError != nil {
-			d.MagError = magError
-		} else {
+			d.DTM = tm.Sub(t0m)
+		} else if d.MagError = magError; d.MagError == nil {
 			d.MagError = errors.New("ICM20948 Error: No new magnetometer values")
 		}
 		return &d
 	}
 
-	// readRegs reads every register of a sample.  It stops at the first error,
-	// so that a later good read cannot hide it.
-	readRegs := func(regMap map[*int16]byte) error {
-		for p, reg := range regMap {
-			v, err := mpu.i2cRead2(reg)
-			if err != nil {
-				return err
-			}
-			*p = v
-		}
-		return nil
-	}
-
 	for {
 		select {
 		case now := <-clock.C: // Read accel/gyro data:
-			err := readRegs(acRegMap)
+			var g1, a1 [3]int16
+			var tmp1 int16
+			var err error
+			g1, a1, tmp1, err = mpu.readGyroAccel()
 			if err != nil && gaError == nil { // Log the start of a failure, not every sample of it
 				log.Printf("ICM20948 Warning: error reading gyro/accel: %s", err)
 			}
-			gaError = err
-			if gaError == nil {
-				t = now // T is the time of the last good sample
-			}
-			curdata = makeMPUData()
-			// Update accumulated values and increment count of gyro/accel readings.
-			// The magnetometer sums are the mag tick's alone: m1..m3 here are
-			// only its last sample, which nm does not count.
-			// A failed sample is not counted: it would average in as zeros (#12).
-			if gaError == nil {
-				avg1 += float64(g1)
-				avg2 += float64(g2)
-				avg3 += float64(g3)
-				ava1 += float64(a1)
-				ava2 += float64(a2)
-				ava3 += float64(a3)
+			// A failed sample is not counted, and T stays at the last good one (#12).
+			if gaError = err; gaError == nil {
+				t = now
+				g, a, tmp = g1, a1, tmp1
+				for i := range g {
+					avg[i] += float64(g[i])
+					ava[i] += float64(a[i])
+				}
 				avtmp += float64(tmp)
 				n++
 			}
+			curdata = makeMPUData()
 			select {
-			case cBuf <- curdata: // We update the buffer every time we read a new value.
+			case mpu.cBuf <- curdata: // We update the buffer every time we read a new value.
 			default: // If buffer is full, remove oldest value and put in newest.
-				<-cBuf
-				cBuf <- curdata
+				select {
+				case <-mpu.cBuf:
+				default:
+				}
+				mpu.cBuf <- curdata
 			}
 		case now := <-clockMag.C: // Read magnetometer data:
-			if mpu.enableMag {
-				// Set AK8963 to slave0 for reading
-				err := mpu.i2cWrite(ICMREG_I2C_SLV0_ADDR, AK8963_I2C_ADDR|READ_FLAG)
-				//I2C slave 0 register address from where to begin data transfer
-				if err == nil {
-					err = mpu.i2cWrite(ICMREG_I2C_SLV0_REG, AK8963_HXL)
+			if !mpu.enableMag || mpu.magErr != nil {
+				continue
+			}
+			m1, err := mpu.readMag()
+			if err == errMagNotReady {
+				// Once is the same measurement as last time, not a fault.  For longer, the
+				// magnetometer has stopped, and C must not go on giving its last value as good.
+				if now.Sub(lastMag) < magStaleAfter {
+					continue
 				}
-				//Tell AK8963 that we will read 7 bytes
-				if err == nil {
-					err = mpu.i2cWrite(ICMREG_I2C_SLV0_CTRL, 0x87)
+			}
+			if err != nil && magError == nil {
+				log.Printf("ICM20948 Warning: error reading magnetometer: %s", err)
+			}
+			if magError = err; magError == nil {
+				m, tm, lastMag = m1, now, now
+				for i := range m {
+					avm[i] += float64(m[i])
 				}
-
-				// Read the actual data
-				if err == nil {
-					err = readRegs(magRegMap)
-				}
-				if err != nil && magError == nil {
-					log.Printf("ICM20948 Warning: error reading magnetometer: %s", err)
-				}
-				magError = err
-				if magError != nil {
-					continue // Don't update the accumulated values
-				}
-				tm = now
-
-				// Test validity of magnetometer data
-				if (byte(m1&0xFF)&AKM_DATA_READY) == 0x00 && (byte(m1&0xFF)&AKM_DATA_OVERRUN) != 0x00 {
-					log.Println("ICM20948 mag data not ready or overflow")
-					log.Printf("ICM20948 m1 LSB: %X\n", byte(m1&0xFF))
-					continue // Don't update the accumulated values
-				}
-
-				if (byte((m4>>8)&0xFF) & AKM_OVERFLOW) != 0x00 {
-					log.Println("ICM20948 mag data overflow")
-					log.Printf("ICM20948 m4 MSB: %X\n", byte((m1>>8)&0xFF))
-					continue // Don't update the accumulated values
-				}
-
-				// Update values and increment count of magnetometer readings
-				avm1 += int32(m1)
-				avm2 += int32(m2)
-				avm3 += int32(m3)
 				nm++
 			}
-		case cC <- curdata: // Send the latest values
-		case cAvg <- makeAvgMPUData(): // Send the averages
-			avg1, avg2, avg3 = 0, 0, 0
-			ava1, ava2, ava3 = 0, 0, 0
-			avm1, avm2, avm3 = 0, 0, 0
+		case req := <-mpu.cRequest:
+			req.result <- req.do()
+		case result := <-mpu.cMagRestart:
+			mpu.magErr = mpu.setupMag()
+			magError = mpu.magErr
+			avm, nm = [3]float64{}, 0
+			result <- mpu.magErr
+		case mpu.cC <- curdata: // Send the latest values
+		case mpu.cAvg <- makeAvgMPUData(): // Send the averages, then start new ones
+			avg, ava, avm = [3]float64{}, [3]float64{}, [3]float64{}
 			avtmp = 0
 			n, nm = 0, 0
 			t0, t0m = t, tm
-		case <-mpu.cClose: // Stop the goroutine, ease up on the CPU
-			return // A bare break would only leave the select and keep polling
+		case <-mpu.cClose:
+			return // "break" would only leave the select, and polling would go on
 		}
 	}
 }
 
-// CloseMPU stops the driver from reading the MPU.  It returns once the read
-// goroutine has done its last bus transaction; the goroutine then closes C,
-// CAvg and CBuf, so a receive on them returns nil, ok false.  Calling it again
-// does nothing.
-// TODO westphae: need a way to start it going again!
+// request is a settings change for the polling loop to carry out.
+type request struct {
+	do     func() error
+	result chan error
+}
+
+// onPoller runs f where it can't interfere with reading the chip. Settings changes switch register
+// banks, so once the polling loop is running only the loop talks to the chip: f is handed to it and
+// run between two readings. Before that (during NewICM20948) f simply runs here.
+func (mpu *ICM20948) onPoller(f func() error) error {
+	if !mpu.polling {
+		return f()
+	}
+	req := request{do: f, result: make(chan error, 1)}
+	select {
+	case mpu.cRequest <- req:
+		return <-req.result
+	case <-mpu.cDone:
+		return errors.New("ICM20948 Error: the driver has been closed")
+	}
+}
+
+// CloseMPU stops the driver from reading the MPU, and waits until it has stopped.
 func (mpu *ICM20948) CloseMPU() {
-	// Nothing to do bitwise for the 9250?
-	mpu.closeOnce.Do(func() { mpu.cClose <- true })
+	mpu.closeOnce.Do(func() { close(mpu.cClose) })
+	<-mpu.cDone
 }
 
 // SetGyroSampleRate changes the sampling rate of the gyro on the MPU.
-func (mpu *ICM20948) SetGyroSampleRate(rate byte) (err error) {
+func (mpu *ICM20948) SetGyroSampleRate(rate byte) error {
+	return mpu.onPoller(func() error { return mpu.setGyroSampleRate(rate) })
+}
+
+func (mpu *ICM20948) setGyroSampleRate(rate byte) (err error) {
 	// Gyro config registers on Bank 2.
 	if errWrite := mpu.setRegBank(2); errWrite != nil {
 		return errors.New("ICM20948 Error: change register bank.")
@@ -550,7 +457,11 @@ func (mpu *ICM20948) SetGyroSampleRate(rate byte) (err error) {
 }
 
 // SetAccelSampleRate changes the sampling rate of the accelerometer on the MPU.
-func (mpu *ICM20948) SetAccelSampleRate(rate byte) (err error) {
+func (mpu *ICM20948) SetAccelSampleRate(rate byte) error {
+	return mpu.onPoller(func() error { return mpu.setAccelSampleRate(rate) })
+}
+
+func (mpu *ICM20948) setAccelSampleRate(rate byte) (err error) {
 	// Gyro config registers on Bank 2.
 	if errWrite := mpu.setRegBank(2); errWrite != nil {
 		return errors.New("ICM20948 Error: change register bank.")
@@ -566,7 +477,11 @@ func (mpu *ICM20948) SetAccelSampleRate(rate byte) (err error) {
 }
 
 // SetGyroLPF sets the low pass filter for the gyro.
-func (mpu *ICM20948) SetGyroLPF(rate byte) (err error) {
+func (mpu *ICM20948) SetGyroLPF(rate byte) error {
+	return mpu.onPoller(func() error { return mpu.setGyroLPF(rate) })
+}
+
+func (mpu *ICM20948) setGyroLPF(rate byte) (err error) {
 	var r byte
 
 	// Gyro config registers on Bank 2.
@@ -598,11 +513,8 @@ func (mpu *ICM20948) SetGyroLPF(rate byte) (err error) {
 		r = BITS_DLPF_GYRO_CFG_6HZ
 	}
 
-	// Clear the old DLPFCFG/FCHOICE bits before OR-ing in the new ones, keeping
-	// GYRO_FS_SEL intact. A plain OR could only ever add bits, so a second call
-	// was able to narrow the filter but never widen it again.
-	cfg &^= BITS_ICM_DLPF_MASK
-	cfg |= r // r already carries FCHOICE=1 to enable the DLPF
+	// Keep only the full-scale bits (2:1). OR-ing onto the old value would keep the old filter bits too.
+	cfg = cfg&0x06 | r
 
 	errWrite := mpu.i2cWrite(ICMREG_GYRO_CONFIG, cfg)
 	if errWrite != nil {
@@ -612,7 +524,11 @@ func (mpu *ICM20948) SetGyroLPF(rate byte) (err error) {
 }
 
 // SetAccelLPF sets the low pass filter for the accelerometer.
-func (mpu *ICM20948) SetAccelLPF(rate byte) (err error) {
+func (mpu *ICM20948) SetAccelLPF(rate byte) error {
+	return mpu.onPoller(func() error { return mpu.setAccelLPF(rate) })
+}
+
+func (mpu *ICM20948) setAccelLPF(rate byte) (err error) {
 	var r byte
 
 	// Accel config registers on Bank 2.
@@ -624,7 +540,7 @@ func (mpu *ICM20948) SetAccelLPF(rate byte) (err error) {
 
 	cfg, err := mpu.i2cRead(ICMREG_ACCEL_CONFIG)
 	if err != nil {
-		return errors.New("ICM20948 Error: SetGyroLPF error reading chip")
+		return errors.New("ICM20948 Error: SetAccelLPF error reading chip")
 	}
 
 	switch {
@@ -642,10 +558,8 @@ func (mpu *ICM20948) SetAccelLPF(rate byte) (err error) {
 		r = BITS_DLPF_ACCEL_CFG_5HZ
 	}
 
-	// Clear the old DLPFCFG/FCHOICE bits before OR-ing in the new ones, keeping
-	// ACCEL_FS_SEL intact. See SetGyroLPF.
-	cfg &^= BITS_ICM_DLPF_MASK
-	cfg |= r // r already carries FCHOICE=1 to enable the DLPF
+	// Keep only the full-scale bits (2:1). OR-ing onto the old value would keep the old filter bits too.
+	cfg = cfg&0x06 | r
 
 	errWrite := mpu.i2cWrite(ICMREG_ACCEL_CONFIG, cfg)
 	if errWrite != nil {
@@ -685,7 +599,11 @@ func (mpu *ICM20948) MagEnabled() bool {
 
 // SetGyroSensitivity sets the gyro sensitivity of the ICM20948; it must be one of the following values:
 // 250, 500, 1000, 2000 (all in deg/s).
-func (mpu *ICM20948) SetGyroSensitivity(sensitivityGyro int) (err error) {
+func (mpu *ICM20948) SetGyroSensitivity(sensitivityGyro int) error {
+	return mpu.onPoller(func() error { return mpu.setGyroSensitivity(sensitivityGyro) })
+}
+
+func (mpu *ICM20948) setGyroSensitivity(sensitivityGyro int) (err error) {
 	var sensGyro byte
 
 	// Gyro config registers on Bank 2.
@@ -709,24 +627,17 @@ func (mpu *ICM20948) SetGyroSensitivity(sensitivityGyro int) (err error) {
 		sensGyro = BITS_FS_250DPS
 		mpu.scaleGyro = 250.0 / float64(math.MaxInt16)
 	default:
-		// Bail out rather than fall through: writing sensGyro==0 here would
-		// silently configure 250 dps while leaving scaleGyro at 0, which zeroes
-		// every gyro reading. NewICM20948 only logs this error, so it must not
-		// leave the chip half-configured.
 		return fmt.Errorf("ICM20948 Error: %d is not a valid gyro sensitivity", sensitivityGyro)
 	}
 
-	// Read-modify-write: GYRO_CONFIG_1 also holds DLPFCFG and FCHOICE, so
-	// writing the range on its own would silently disable the low pass filter
-	// for any caller that changes sensitivity after initialization.
+	// Read-modify-write: the register also holds DLPFCFG and FCHOICE.
 	cfg, errRead := mpu.i2cRead(ICMREG_GYRO_CONFIG)
 	if errRead != nil {
 		return errors.New("ICM20948 Error: couldn't read gyro config")
 	}
-	cfg &^= BITS_ICM_FS_SEL_MASK
-	cfg |= sensGyro
+	sensGyro |= cfg &^ BITS_ICM_FS_SEL_MASK
 
-	if errWrite := mpu.i2cWrite(ICMREG_GYRO_CONFIG, cfg); errWrite != nil {
+	if errWrite := mpu.i2cWrite(ICMREG_GYRO_CONFIG, sensGyro); errWrite != nil {
 		err = errors.New("ICM20948 Error: couldn't set gyro sensitivity")
 	}
 
@@ -740,6 +651,10 @@ func (mpu *ICM20948) setRegBank(bank byte) error {
 // SetAccelSensitivity sets the accelerometer sensitivity of the ICM20948; it must be one of the following values:
 // 2, 4, 8, 16, all in G (gravity).
 func (mpu *ICM20948) SetAccelSensitivity(sensitivityAccel int) error {
+	return mpu.onPoller(func() error { return mpu.setAccelSensitivity(sensitivityAccel) })
+}
+
+func (mpu *ICM20948) setAccelSensitivity(sensitivityAccel int) error {
 	var sensAccel byte
 
 	// Accel config registers on Bank 2.
@@ -766,17 +681,14 @@ func (mpu *ICM20948) SetAccelSensitivity(sensitivityAccel int) error {
 		return fmt.Errorf("ICM20948 Error: %d is not a valid accel sensitivity", sensitivityAccel)
 	}
 
-	// Read-modify-write: ACCEL_CONFIG also holds DLPFCFG and FCHOICE, so
-	// writing the range on its own would silently disable the low pass filter
-	// for any caller that changes sensitivity after initialization.
+	// Read-modify-write: the register also holds DLPFCFG and FCHOICE.
 	cfg, errRead := mpu.i2cRead(ICMREG_ACCEL_CONFIG)
 	if errRead != nil {
 		return errors.New("ICM20948 Error: couldn't read accel config")
 	}
-	cfg &^= BITS_ICM_FS_SEL_MASK
-	cfg |= sensAccel
+	sensAccel |= cfg &^ BITS_ICM_FS_SEL_MASK
 
-	if errWrite := mpu.i2cWrite(ICMREG_ACCEL_CONFIG, cfg); errWrite != nil {
+	if errWrite := mpu.i2cWrite(ICMREG_ACCEL_CONFIG, sensAccel); errWrite != nil {
 		return errors.New("ICM20948 Error: couldn't set accel sensitivity")
 	}
 
@@ -786,6 +698,10 @@ func (mpu *ICM20948) SetAccelSensitivity(sensitivityAccel int) error {
 // ReadAccelBias reads the bias accelerometer value stored on the chip.
 // These values are set at the factory.
 func (mpu *ICM20948) ReadAccelBias(sensitivityAccel int) error {
+	return mpu.onPoller(func() error { return mpu.readAccelBias(sensitivityAccel) })
+}
+
+func (mpu *ICM20948) readAccelBias(sensitivityAccel int) error {
 	if errWrite := mpu.setRegBank(1); errWrite != nil {
 		return errors.New("ICM20948 Error: change register bank.")
 	}
@@ -831,6 +747,10 @@ func (mpu *ICM20948) ReadAccelBias(sensitivityAccel int) error {
 // ReadGyroBias reads the bias gyro value stored on the chip.
 // These values are set at the factory.
 func (mpu *ICM20948) ReadGyroBias(sensitivityGyro int) error {
+	return mpu.onPoller(func() error { return mpu.readGyroBias(sensitivityGyro) })
+}
+
+func (mpu *ICM20948) readGyroBias(sensitivityGyro int) error {
 	if errWrite := mpu.setRegBank(2); errWrite != nil {
 		return errors.New("ICM20948 Error: change register bank.")
 	}
@@ -869,86 +789,6 @@ func (mpu *ICM20948) ReadGyroBias(sensitivityGyro int) error {
 	default:
 		return fmt.Errorf("ICM20948 Error: %d is not a valid gyro sensitivity", sensitivityGyro)
 	}
-
-	return nil
-}
-
-// ReadMagCalibration reads the magnetometer bias values stored on the chpi.
-// These values are set at the factory.
-func (mpu *ICM20948) ReadMagCalibration() error {
-	// Enable bypass mode
-	var tmp uint8
-	var err error
-	tmp, err = mpu.i2cRead(ICMREG_USER_CTRL)
-	if err != nil {
-		return errors.New("ReadMagCalibration error reading chip")
-	}
-	if err = mpu.i2cWrite(ICMREG_USER_CTRL, tmp & ^BIT_AUX_IF_EN); err != nil {
-		return errors.New("ReadMagCalibration error reading chip")
-	}
-	time.Sleep(3 * time.Millisecond)
-	if err = mpu.i2cWrite(ICMREG_INT_PIN_CFG, BIT_BYPASS_EN); err != nil {
-		return errors.New("ReadMagCalibration error reading chip")
-	}
-
-	// Prepare for getting sensitivity data from AK8963
-	//Set the I2C slave address of AK8963
-	if err = mpu.i2cWrite(ICMREG_I2C_SLV0_ADDR, AK8963_I2C_ADDR); err != nil {
-		return errors.New("ReadMagCalibration error reading chip")
-	}
-	// Power down the AK8963
-	if err = mpu.i2cWrite(ICMREG_I2C_SLV0_CTRL, AK8963_CNTL1); err != nil {
-		return errors.New("ReadMagCalibration error reading chip")
-	}
-	// Power down the AK8963
-	if err = mpu.i2cWrite(ICMREG_I2C_SLV0_DO, AKM_POWER_DOWN); err != nil {
-		return errors.New("ReadMagCalibration error reading chip")
-	}
-	time.Sleep(time.Millisecond)
-	// Fuse AK8963 ROM access
-	if mpu.i2cWrite(ICMREG_I2C_SLV0_DO, AK8963_I2CDIS); err != nil {
-		return errors.New("ReadMagCalibration error reading chip")
-	}
-	time.Sleep(time.Millisecond)
-
-	// Get sensitivity data from AK8963 fuse ROM
-	mcal1, err := mpu.i2cRead(AK8963_ASAX)
-	if err != nil {
-		return errors.New("ReadMagCalibration error reading chip")
-	}
-	mcal2, err := mpu.i2cRead(AK8963_ASAY)
-	if err != nil {
-		return errors.New("ReadMagCalibration error reading chip")
-	}
-	mcal3, err := mpu.i2cRead(AK8963_ASAZ)
-	if err != nil {
-		return errors.New("ReadMagCalibration error reading chip")
-	}
-
-	mpu.mcal1 = float64(int16(mcal1)+128) / 256 * scaleMag
-	mpu.mcal2 = float64(int16(mcal2)+128) / 256 * scaleMag
-	mpu.mcal3 = float64(int16(mcal3)+128) / 256 * scaleMag
-
-	// Clean up from getting sensitivity data from AK8963
-	// Fuse AK8963 ROM access
-	if err = mpu.i2cWrite(ICMREG_I2C_SLV0_DO, AK8963_I2CDIS); err != nil {
-		return errors.New("ReadMagCalibration error reading chip")
-	}
-	time.Sleep(time.Millisecond)
-
-	// Disable bypass mode now that we're done getting sensitivity data
-	tmp, err = mpu.i2cRead(ICMREG_USER_CTRL)
-	if err != nil {
-		return errors.New("ReadMagCalibration error reading chip")
-	}
-	if err = mpu.i2cWrite(ICMREG_USER_CTRL, tmp|BIT_AUX_IF_EN); err != nil {
-		return errors.New("ReadMagCalibration error reading chip")
-	}
-	time.Sleep(3 * time.Millisecond)
-	if err = mpu.i2cWrite(ICMREG_INT_PIN_CFG, 0x00); err != nil {
-		return errors.New("ReadMagCalibration error reading chip")
-	}
-	time.Sleep(3 * time.Millisecond)
 
 	return nil
 }
